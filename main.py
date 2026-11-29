@@ -515,21 +515,30 @@ def _qr_image(qr_data: str) -> Image.Image:
     return qr.make_image(fill_color="black", back_color="white").convert("RGBA")
 
 
-def _check_qr_image_size(image_bytes: bytes, qr_data: str) -> None:
+def _qr_image_for_size(qr_data: str, image_size: tuple[int, int]) -> Image.Image:
     qr_img = _qr_image(qr_data)
+    width, height = image_size
+    box_size = max(3, (max(width, height) * 4 + 799) // 800)
+    qr_width = (qr_img.width // 3) * box_size
+    if width < qr_width + 30 or height < qr_width + 30:
+        raise HTTPException(
+            status_code=400,
+            detail="أبعاد الصورة لا تكفي لباركود واضح، اختر صورة أعرض أو أقصر",
+        )
+    if qr_width != qr_img.width:
+        qr_img = qr_img.resize((qr_width, qr_width), Image.Resampling.NEAREST)
+    return qr_img
+
+
+def _check_qr_image_size(image_bytes: bytes, qr_data: str) -> None:
     with Image.open(io.BytesIO(image_bytes)) as image:
-        if image.width < qr_img.width + 30 or image.height < qr_img.height + 30:
-            raise HTTPException(
-                status_code=400,
-                detail="الصورة صغيرة جداً لباركود اسم التاجر والموديل، اختر صورة أكبر",
-            )
+        _qr_image_for_size(qr_data, image.size)
 
 
 def _apply_qr_overlay_sync(image_bytes: bytes, qr_data: str) -> bytes:
-    _check_qr_image_size(image_bytes, qr_data)
     base_image = Image.open(io.BytesIO(image_bytes)).convert("RGBA")
     base_w, base_h = base_image.size
-    qr_img = _qr_image(qr_data)
+    qr_img = _qr_image_for_size(qr_data, base_image.size)
     margin = 15
     position_x = base_w - qr_img.width - margin
     position_y = base_h - qr_img.height - margin
@@ -2281,6 +2290,10 @@ def _decode_whatsapp_image(image_bytes: bytes) -> Optional[str]:
     if img_cv is None:
         return None
 
+    h, w, _ = img_cv.shape
+    if h < 4 or w < 4:
+        return None
+
     detector = cv2.QRCodeDetector()
 
     val, _, _ = detector.detectAndDecode(img_cv)
@@ -2288,7 +2301,6 @@ def _decode_whatsapp_image(image_bytes: bytes) -> Optional[str]:
         print(f"QR decoded from full image: {val}")
         return val.strip()
 
-    h, w, _ = img_cv.shape
     crop_y1 = int(h * 0.65)
     crop_x1 = int(w * 0.65)
     bottom_right_crop = img_cv[crop_y1:h, crop_x1:w]
@@ -2313,6 +2325,16 @@ def _decode_whatsapp_image(image_bytes: bytes) -> Optional[str]:
     if val_enhanced and val_enhanced.strip():
         print(f"QR decoded from enhanced crop: {val_enhanced}")
         return val_enhanced.strip()
+
+    corner = img_cv[int(h * 0.85):h, int(w * 0.85):w]
+    corner_gray = cv2.cvtColor(corner, cv2.COLOR_BGR2GRAY)
+    corner_enlarged = cv2.resize(
+        corner_gray, (0, 0), fx=3.0, fy=3.0, interpolation=cv2.INTER_CUBIC,
+    )
+    val_corner, _, _ = detector.detectAndDecode(corner_enlarged)
+    if val_corner and val_corner.strip():
+        print(f"QR decoded from enlarged corner: {val_corner}")
+        return val_corner.strip()
 
     print("QR not found in the original or cropped image")
     return None
