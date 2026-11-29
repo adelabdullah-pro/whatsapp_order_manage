@@ -97,7 +97,6 @@ WHATSAPP_VERIFY_TOKEN = os.getenv("WHATSAPP_VERIFY_TOKEN")
 META_APP_SECRET = os.getenv("META_APP_SECRET")
 WHATSAPP_TOKEN = os.getenv("WHATSAPP_TOKEN")
 PHONE_NUMBER_ID = os.getenv("PHONE_NUMBER_ID")
-WHATSAPP_MERCHANT_PHONE = os.getenv("WHATSAPP_MERCHANT_PHONE", "").strip()
 MAX_SCAN_IMAGE_BYTES = 10 * 1024 * 1024
 _durable_queue_setting = os.getenv("WHATSAPP_DURABLE_QUEUE_ENABLED", "false").strip().lower()
 if _durable_queue_setting not in {"true", "false"}:
@@ -965,14 +964,36 @@ async def send_whatsapp_message(to_phone: str, text: str):
             return False
 
 
-def whatsapp_image_forward_action(media_id: str) -> dict:
-    merchant_phone = WHATSAPP_MERCHANT_PHONE
-    if not re.fullmatch(r"\+?[1-9][0-9]{7,14}", merchant_phone):
-        raise RuntimeError("WHATSAPP_MERCHANT_PHONE is missing or invalid")
+class WhatsAppForwardingConfigurationError(ValueError):
+    pass
+
+
+async def whatsapp_image_forward_action(media_id: str) -> dict:
+    if not isinstance(media_id, str) or not media_id.strip():
+        raise WhatsAppForwardingConfigurationError("WhatsApp image media ID is missing")
+    result = await _execute_db_query(
+        supabase_admin.table("store_settings").select("phone").limit(2)
+    )
+    if not isinstance(result.data, list):
+        raise RuntimeError("Invalid store settings response")
+    if len(result.data) != 1 or not isinstance(result.data[0], dict):
+        raise WhatsAppForwardingConfigurationError("Expected exactly one store")
+    phone = result.data[0].get("phone")
+    if not isinstance(phone, str):
+        raise WhatsAppForwardingConfigurationError("Store phone is missing")
+    normalized = "".join(
+        str(unicodedata.decimal(char)) if char.isdecimal() else char
+        for char in phone.strip()
+    )
+    if not re.fullmatch(r"\+?[0-9 ()-]+", normalized):
+        raise WhatsAppForwardingConfigurationError("Store phone is invalid")
+    merchant_phone = re.sub(r"[ ()-]", "", normalized)
     if merchant_phone.startswith("+"):
         merchant_phone = merchant_phone[1:]
-    if not isinstance(media_id, str) or not media_id.strip():
-        raise ValueError("WhatsApp image media ID is missing")
+    elif merchant_phone.startswith("00"):
+        merchant_phone = merchant_phone[2:]
+    if not re.fullmatch(r"[1-9][0-9]{7,14}", merchant_phone):
+        raise WhatsAppForwardingConfigurationError("Store phone is invalid")
     return {
         "kind": "reply", "session_mode": "keep",
         "text": "شكراً لإرسال الصورة 🌷 طلبك قيد البحث وسيتواصل معك التاجر.",
@@ -2165,19 +2186,25 @@ async def receive_whatsapp_message(request: Request):
                             continue
                         if not barcode_value:
                             try:
-                                forward = whatsapp_image_forward_action(image.get("id"))
-                                await send_whatsapp_message(sender_phone, forward["text"])
+                                forward = await whatsapp_image_forward_action(image.get("id"))
                                 async with httpx.AsyncClient(timeout=30) as client:
                                     await send_whatsapp_image(
                                         client, forward["forward_phone"],
                                         forward["forward_media_id"], sender_phone,
                                     )
-                            except (httpx.HTTPError, ValueError, RuntimeError) as error:
-                                print("WhatsApp image forwarding failed:", type(error).__name__)
+                            except Exception as error:
+                                if isinstance(error, WhatsAppForwardingConfigurationError):
+                                    print("WhatsApp image forwarding configuration:", str(error))
+                                elif isinstance(error, httpx.HTTPStatusError):
+                                    print("WhatsApp image forwarding HTTP status:", error.response.status_code)
+                                else:
+                                    print("WhatsApp image forwarding failed:", type(error).__name__)
                                 await send_whatsapp_message(
                                     sender_phone,
                                     "تعذر تحويل الصورة للتاجر حالياً، يرجى التواصل معه مباشرة.",
                                 )
+                            else:
+                                await send_whatsapp_message(sender_phone, forward["text"])
                             continue
 
                         action = await start_whatsapp_product_order(
