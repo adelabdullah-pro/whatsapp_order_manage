@@ -8,6 +8,7 @@ import re
 import unicodedata
 import math
 from urllib.parse import urlparse
+from uuid import uuid4
 from bidi.algorithm import get_display
 from typing import Optional, List, Any
 from fastapi import (
@@ -112,6 +113,57 @@ supabase_admin: Client = create_client(
 
 async def _execute_db_query(query: Any) -> Any:
     return await run_in_threadpool(query.execute)
+
+
+async def _begin_product_write(product_id: str, user_id: str, token: str, new: bool):
+    result = await _execute_db_query(supabase_admin.rpc("begin_product_write", {
+        "p_product_id": product_id, "p_owner_id": user_id,
+        "p_token": token, "p_new": new,
+    }))
+    if result.data is not True:
+        raise HTTPException(
+            status_code=409,
+            detail="المنتج غير متاح للتعديل أو توجد عملية أخرى قيد التنفيذ",
+        )
+
+
+async def _end_product_write(product_id: str, user_id: str, token: str):
+    result = await _execute_db_query(supabase_admin.rpc("end_product_write", {
+        "p_product_id": product_id, "p_owner_id": user_id, "p_token": token,
+    }))
+    if result.data is not True:
+        raise RuntimeError("Product write lock could not be released")
+
+
+def _cleanup_product_images(product_id: str, user_id: str) -> bool:
+    params = {"p_product_id": product_id, "p_owner_id": user_id}
+    paths = supabase_admin.rpc("product_cleanup_paths", params).execute().data
+    if paths is None:
+        return True
+    if not isinstance(paths, list) or not all(isinstance(path, str) for path in paths):
+        raise ValueError("Invalid product image cleanup paths")
+    bucket = supabase_admin.storage.from_("product-images")
+    for offset in range(0, len(paths), 100):
+        bucket.remove(paths[offset:offset + 100])
+    return supabase_admin.rpc("finish_product_image_cleanup", params).execute().data is True
+
+
+def _retry_product_image_cleanup(user_id: str) -> bool:
+    jobs = (
+        supabase_admin.table("product_image_cleanup").select("product_id")
+        .eq("owner_id", user_id).limit(20).execute().data
+    )
+    if not isinstance(jobs, list):
+        raise ValueError("Invalid product image cleanup queue")
+    pending = len(jobs) == 20
+    for job in jobs:
+        try:
+            if not _cleanup_product_images(str(job["product_id"]), user_id):
+                pending = True
+        except Exception as error:
+            print("Product image cleanup retry failed:", repr(error))
+            pending = True
+    return pending
 
 
 # ==================== إعدادات WhatsApp API ====================
@@ -502,7 +554,7 @@ async def _find_product_from_qr(qr_value: str, columns: str) -> Optional[dict]:
     if not model_number:
         return None
 
-    query = supabase_admin.table("products").select(columns)
+    query = supabase_admin.table("products").select(columns).neq("status", "archived")
     query = (
         query.eq("model_number", model_number)
         if merchant_name is not None
@@ -632,6 +684,7 @@ async def _check_uploaded_qr_images(form: Any, color_count: int, qr_data: str) -
 @app.get("/api/products")
 def get_products(user_id: str = Depends(get_current_user_id)):
     try:
+        cleanup_pending = _retry_product_image_cleanup(user_id)
         # جلب المنتجات التي لم يتم أرشفعتها فقط للتاجر الحالي
         response = (
             supabase_admin.table("products")
@@ -643,7 +696,8 @@ def get_products(user_id: str = Depends(get_current_user_id)):
 
         return {
             "status": "success",
-            "data": response.data
+            "data": response.data,
+            "image_cleanup_pending": cleanup_pending,
         }
 
     except Exception as e:
@@ -720,6 +774,8 @@ async def add_product_with_images(
     request: Request,
     user_id: str = Depends(get_current_user_id)
 ):
+    product_id = str(uuid4())
+    write_token = None
     try:
         form = await request.form()
 
@@ -774,6 +830,7 @@ async def add_product_with_images(
         await _check_uploaded_qr_images(form, len(colors_data), qr_code_value)
 
         prod_data = {
+            "id": product_id,
             "owner_id": user_id,
             "model_number": model_number,
             "name": name,
@@ -786,8 +843,11 @@ async def add_product_with_images(
             "manual_stock_deduction": manual_stock_deduction,
         }
 
+        token = str(uuid4())
+        await _begin_product_write(product_id, user_id, token, new=True)
+        write_token = token
         prod_res = await _execute_db_query(
-            supabase.table("products")
+            supabase_admin.table("products")
             .insert(prod_data)
         )
 
@@ -797,7 +857,8 @@ async def add_product_with_images(
                 detail="فشل إنشاء المنتج الأساسي في قاعدة البيانات"
             )
 
-        product_id = prod_res.data[0]["id"]
+        if str(prod_res.data[0]["id"]) != product_id:
+            raise RuntimeError("Product insert returned an unexpected identifier")
 
         general_images = form.getlist("general_images")
 
@@ -819,20 +880,20 @@ async def add_product_with_images(
                 )
 
                 await run_in_threadpool(
-                    supabase.storage.from_("product-images").upload,
+                    supabase_admin.storage.from_("product-images").upload,
                     file_path,
                     processed_bytes,
                     file_options={"content-type": "image/jpeg"},
                 )
 
                 public_url = (
-                    supabase.storage
+                    supabase_admin.storage
                     .from_("product-images")
                     .get_public_url(file_path)
                 )
 
                 await _execute_db_query(
-                    supabase.table("product_images").insert({
+                    supabase_admin.table("product_images").insert({
                         "product_id": product_id,
                         "image_url": public_url,
                         "image_type": "general"
@@ -854,7 +915,7 @@ async def add_product_with_images(
                 color_insert_data["color_code"] = color_item.get("color_code")
 
             color_res = await _execute_db_query(
-                supabase.table("product_colors").insert(color_insert_data)
+                supabase_admin.table("product_colors").insert(color_insert_data)
             )
 
             if color_res.data:
@@ -870,7 +931,7 @@ async def add_product_with_images(
                 for variant in variants:
                     size_label = str(variant.get("size_label") or "").strip() or "الافتراضي"
                     await _execute_db_query(
-                        supabase.table("product_variants").insert({
+                        supabase_admin.table("product_variants").insert({
                             "color_id": color_id,
                             "size_label": size_label,
                             "stock_qty": variant.get("stock_qty", 0)
@@ -897,20 +958,20 @@ async def add_product_with_images(
                         )
 
                         await run_in_threadpool(
-                            supabase.storage.from_("product-images").upload,
+                            supabase_admin.storage.from_("product-images").upload,
                             file_path,
                             processed_bytes,
                             file_options={"content-type": "image/jpeg"},
                         )
 
                         public_url = (
-                            supabase.storage
+                            supabase_admin.storage
                             .from_("product-images")
                             .get_public_url(file_path)
                         )
 
                         await _execute_db_query(
-                            supabase.table("product_images").insert({
+                            supabase_admin.table("product_images").insert({
                                 "product_id": product_id,
                                 "color_id": color_id,
                                 "image_url": public_url,
@@ -938,8 +999,11 @@ async def add_product_with_images(
             ) from e
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"خطأ أثناء حفظ المنتج: {str(e)}"
+            detail="تعذر إكمال حفظ المنتج وقد يكون حُفظ جزئياً؛ راجع القائمة قبل إعادة المحاولة"
         )
+    finally:
+        if write_token:
+            await _end_product_write(product_id, user_id, write_token)
 # ==================== جلب صور المنتجات ====================
 
 # ==================== جلب صور المنتجات ====================
@@ -954,6 +1018,7 @@ def get_product_images(
             supabase_admin.table("products")
             .select("id")
             .eq("owner_id", user_id)
+            .neq("status", "archived")
             .execute()
         )
 
@@ -2703,6 +2768,11 @@ def update_order_status(
         raise
     except Exception as e:
         print("❌ Error updating order status:", repr(e))
+        if "ARCHIVED_PRODUCT_ORDER" in str(e):
+            raise HTTPException(
+                status_code=409,
+                detail="لا يمكن إعادة فتح الطلب لأن أحد منتجاته مؤرشف",
+            ) from e
         if "INSUFFICIENT_INVENTORY" in str(e):
             raise HTTPException(
                 status_code=409,
@@ -3152,70 +3222,43 @@ def get_sales_reports(user_id: str = Depends(get_current_user_id)):
         raise HTTPException(status_code=500, detail=str(e))
 
 
-# ==================== مسار الحذف المنطقي للمنتج (Soft Delete) ====================
 @app.delete("/api/products/{product_id}")
 def delete_product(
     product_id: str,
     user_id: str = Depends(get_current_user_id)
 ):
     try:
-        # 1. التأكد أن المنتج يخص التاجر الحالي
-        check_prod = (
-            supabase_admin.table("products")
-            .select("id, name")
-            .eq("id", product_id)
-            .eq("owner_id", user_id)
-            .execute()
-        )
-
-        if not check_prod.data:
+        result = supabase_admin.rpc("archive_product_for_cleanup", {
+            "p_product_id": product_id, "p_owner_id": user_id,
+        }).execute().data
+        errors = {
+            "not_found": (404, "المنتج غير موجود أو ليس لديك صلاحية لحذفه"),
+            "busy": (409, "توجد عملية تعديل أو حفظ للمنتج؛ حاول مجدداً بعد انتهائها"),
+            "active_orders": (409, "لا يمكن حذف المنتج قبل استلام أو إلغاء جميع طلباته"),
+            "unsupported_images": (409, "تعذر حذف الصور لأن بعض مساراتها تحتاج إلى مراجعة"),
+        }
+        if result in errors:
+            code, detail = errors[result]
+            raise HTTPException(status_code=code, detail=detail)
+        if result != "ready":
+            raise RuntimeError("Invalid archive product response")
+        if not _cleanup_product_images(product_id, user_id):
             raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="المنتج غير موجود أو ليس لديك صلاحية لحذفه"
+                status_code=503,
+                detail="أُرشف المنتج لكن لم يكتمل حذف الصور؛ ستُعاد المحاولة عند فتح قائمة المنتجات",
             )
-
-        # 2. فحص ما إذا كان المنتج مرتبطاً بطلبات نشطة أو معلقة لم تكتمل
-        active_items_res = (
-            supabase_admin.table("order_items")
-            .select("order_id, orders(status)")
-            .eq("product_id", product_id)
-            .execute()
-        )
-        
-        if active_items_res.data:
-            for item in active_items_res.data:
-                order_status = item.get("orders", {}).get("status")
-                if order_status and order_status not in ["completed", "cancelled"]:
-                    raise HTTPException(
-                        status_code=status.HTTP_400_BAD_REQUEST,
-                        detail="لا يمكن حذف المنتج لأنه مرتبط بطلب نشط قيد التنفيذ حالياً"
-                    )
-
-        # 3. تطبيق الحذف المنطقي (Soft Delete) بدلاً من الحذف النهائي
-        # نحول حالته إلى archived ونعطل ظهوره لكي لا يؤثر على الفواتير والسجلات التاريخية
-        update_res = (
-            supabase_admin.table("products")
-            .update({
-                "status": "archived",
-                "updated_at": datetime.now(timezone.utc).isoformat()
-            })
-            .eq("id", product_id)
-            .eq("owner_id", user_id)
-            .execute()
-        )
-
         return {
             "status": "success",
-            "message": "تم أرشفة وحذف المنتج منطقياً بنجاح مع الحفاظ على السجلات التاريخية للفواتير"
+            "message": "تمت أرشفة المنتج وحذف صوره مع الحفاظ على بيانات الطلبات"
         }
 
     except HTTPException:
         raise
     except Exception as e:
-        print("❌ Error soft-deleting product:", repr(e))
+        print("❌ Error archiving product or deleting images:", repr(e))
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"خطأ أثناء أرشفة المنتج: {str(e)}"
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="تعذر إكمال الأرشفة أو حذف الصور؛ تحقق من قائمة المنتجات وأعد المحاولة"
         )
 
 # ==================== جلب التفاصيل الكاملة للمنتج (لشاشة التعديل) ====================
@@ -3251,7 +3294,11 @@ async def update_product(
     request: Request,
     user_id: str = Depends(get_current_user_id)
 ):
+    write_token = None
     try:
+        token = str(uuid4())
+        await _begin_product_write(product_id, user_id, token, new=False)
+        write_token = token
         form = await request.form()
 
         model_number = form.get("model_number")
@@ -3559,6 +3606,9 @@ async def update_product(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"خطأ أثناء تحديث المنتج: {str(e)}"
         )
+    finally:
+        if write_token:
+            await _end_product_write(product_id, user_id, write_token)
 
 
 # ==================== تهيئة اتصال قاعدة البيانات المركزية المستقلة ====================
