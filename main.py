@@ -3505,6 +3505,7 @@ async def update_product(
 
         for index, color_item in enumerate(colors_data):
             color_name = color_item.get("color_name")
+
             if not color_name or not str(color_name).strip():
                 continue
 
@@ -3602,6 +3603,11 @@ async def update_product(
         raise
     except Exception as e:
         print("❌ Error updating product securely:", repr(e))
+        if _is_duplicate_model_number_error(e):
+            raise HTTPException(
+                status_code=409,
+                detail="رقم الموديل مستخدم بالفعل، يرجى إدخال رقم آخر.",
+            ) from e
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"خطأ أثناء تحديث المنتج: {str(e)}"
