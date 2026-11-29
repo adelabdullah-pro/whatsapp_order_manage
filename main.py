@@ -716,11 +716,6 @@ async def add_product_with_images(
             "description": description,
             "retail_price": retail_price,
             "wholesale_price": wholesale_price,
-            "weight_kg": (
-                weight_kg_min
-                if weight_kg_min == weight_kg_max
-                else None
-            ),
             "weight_kg_min": weight_kg_min,
             "weight_kg_max": weight_kg_max,
             "status": product_status,
@@ -3088,7 +3083,7 @@ async def update_product(
         current_prod_res = await _execute_db_query(
             supabase_admin.table("products")
             .select(
-                "model_number, owner_id, manual_stock_deduction, weight_kg, "
+                "model_number, owner_id, manual_stock_deduction, "
                 "weight_kg_min, weight_kg_max"
             )
             .eq("id", product_id)
@@ -3116,14 +3111,6 @@ async def update_product(
         else:
             weight_kg_min = current_product.get("weight_kg_min")
             weight_kg_max = current_product.get("weight_kg_max")
-            if weight_kg_min is None and weight_kg_max is None:
-                weight_kg_min = current_product.get("weight_kg")
-                weight_kg_max = current_product.get("weight_kg")
-        weight_kg = (
-            weight_kg_min
-            if weight_kg_min == weight_kg_max
-            else None
-        )
         manual_stock_deduction = _parse_boolean_form_value(
             form.get("manual_stock_deduction"),
             default=current_prod_res.data[0].get("manual_stock_deduction", False),
@@ -3206,7 +3193,6 @@ async def update_product(
             "description": description,
             "retail_price": retail_price,
             "wholesale_price": wholesale_price,
-            "weight_kg": weight_kg,
             "weight_kg_min": weight_kg_min,
             "weight_kg_max": weight_kg_max,
             "status": product_status,
