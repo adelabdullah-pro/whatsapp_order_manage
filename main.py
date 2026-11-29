@@ -97,6 +97,7 @@ WHATSAPP_VERIFY_TOKEN = os.getenv("WHATSAPP_VERIFY_TOKEN")
 META_APP_SECRET = os.getenv("META_APP_SECRET")
 WHATSAPP_TOKEN = os.getenv("WHATSAPP_TOKEN")
 PHONE_NUMBER_ID = os.getenv("PHONE_NUMBER_ID")
+WHATSAPP_MERCHANT_PHONE = os.getenv("WHATSAPP_MERCHANT_PHONE", "").strip()
 MAX_SCAN_IMAGE_BYTES = 10 * 1024 * 1024
 _durable_queue_setting = os.getenv("WHATSAPP_DURABLE_QUEUE_ENABLED", "false").strip().lower()
 if _durable_queue_setting not in {"true", "false"}:
@@ -931,6 +932,7 @@ async def send_whatsapp_message(to_phone: str, text: str):
         print("❌ خطأ: WHATSAPP_TOKEN أو PHONE_NUMBER_ID غير معرفات في البيئة!")
         return False
 
+
     url = f"https://graph.facebook.com/v19.0/{PHONE_NUMBER_ID}/messages"
     headers = {
         "Authorization": f"Bearer {WHATSAPP_TOKEN}",
@@ -952,6 +954,39 @@ async def send_whatsapp_message(to_phone: str, text: str):
         except Exception as e:
             print("❌ Exception in send_whatsapp_message:", repr(e))
             return False
+
+
+def whatsapp_image_forward_action(media_id: str) -> dict:
+    merchant_phone = WHATSAPP_MERCHANT_PHONE
+    if not re.fullmatch(r"\+?[1-9][0-9]{7,14}", merchant_phone):
+        raise RuntimeError("WHATSAPP_MERCHANT_PHONE is missing or invalid")
+    if merchant_phone.startswith("+"):
+        merchant_phone = merchant_phone[1:]
+    if not isinstance(media_id, str) or not media_id.strip():
+        raise ValueError("WhatsApp image media ID is missing")
+    return {
+        "kind": "reply", "session_mode": "keep",
+        "text": "شكراً لإرسال الصورة 🌷 طلبك قيد البحث وسيتواصل معك التاجر.",
+        "forward_media_id": media_id, "forward_phone": merchant_phone,
+    }
+
+
+async def send_whatsapp_image(
+    client: httpx.AsyncClient, to_phone: str, media_id: str, sender: str
+) -> None:
+    if not WHATSAPP_TOKEN or not PHONE_NUMBER_ID:
+        raise RuntimeError("WhatsApp sending is not configured")
+    response = await client.post(
+        f"https://graph.facebook.com/v19.0/{PHONE_NUMBER_ID}/messages",
+        headers={"Authorization": f"Bearer {WHATSAPP_TOKEN}"},
+        json={
+            "messaging_product": "whatsapp", "to": to_phone, "type": "image",
+            "image": {"id": media_id, "caption": f"صورة منتج من العميل: {sender}"},
+        },
+    )
+    response.raise_for_status()
+
+
 # ==================== WhatsApp Webhook Routes ====================
 
 @app.get("/webhook")
@@ -1541,6 +1576,130 @@ def find_requested_variant(caption: str, colors: list):
     return color, default_variants[0], None
 
 
+_ORDER_NUMBER = re.compile(r"(?<![\w.])[-+]?\d+(?:[.٫,]\d+)?(?![\w.])")
+
+
+def _order_numbers(text: str) -> list[str]:
+    normalized = "".join(
+        str(unicodedata.digit(char)) if char.isdigit() else char
+        for char in text
+    )
+    return [match.group().replace("٫", ".").replace(",", ".")
+            for match in _ORDER_NUMBER.finditer(normalized)]
+
+
+def advance_whatsapp_order_details(session: dict, text: str) -> dict:
+    session = dict(session)
+    if session.get("step") == "name":
+        name = text.strip()
+        if not name:
+            return {"kind": "reply", "session_mode": "set", "session": session,
+                    "text": "أرسل اسمك فقط لإكمال الطلب."}
+        session["customer_name"] = name
+        return {"kind": "order", "session_mode": "clear", "session": session}
+
+    text = " ".join(filter(None, (session.pop("pending_details", ""), text.strip())))
+    colors = session.get("product_colors", [])
+    if not session.get("color_name"):
+        matching = [color for color in colors
+                    if color_terms_match(text, color.get("color_name", ""))]
+        if len(matching) != 1:
+            session["pending_details"] = text
+            session["step"] = "details"
+            return {"kind": "reply", "session_mode": "set", "session": session,
+                    "text": "أرسل لون المنتج لإكمال الحجز، وأضف المقاس والوزن إن أمكن."}
+        session["color_name"] = matching[0]["color_name"]
+
+    numbers = _order_numbers(text)
+    had_variant = bool(session.get("variant_id"))
+    if not had_variant:
+        color = next((item for item in colors
+                      if item.get("color_name") == session["color_name"]), None)
+        if color is None:
+            raise RuntimeError("WhatsApp order color is missing")
+        # Only the first number can identify the size; later numbers are weight.
+        found_number = False
+
+        def first_number_only(match):
+            nonlocal found_number
+            if found_number:
+                return " "
+            found_number = True
+            return match.group()
+
+        size_text = _ORDER_NUMBER.sub(first_number_only, text)
+        _, variant, missing = find_requested_variant(
+            f"{session['color_name']} {size_text}", [color]
+        )
+        if (variant and numbers and numbers[0].startswith("-")
+                and normalize_order_text(str(variant.get("size_label", ""))).isdigit()):
+            variant, missing = None, "size"
+        if missing == "inventory":
+            return {"kind": "reply", "session_mode": "clear",
+                    "text": f"لا يوجد مخزون مسجل للون {session['color_name']} حالياً. يرجى التواصل مع التاجر."}
+        if missing:
+            session["step"] = "details"
+            return {"kind": "reply", "session_mode": "set", "session": session,
+                    "text": f"تعرفت على اللون {session['color_name']}. أرسل المقاس المطلوب لإكمال الحجز."}
+        if (variant.get("stock_qty") or 0) < 1:
+            return {"kind": "reply", "session_mode": "clear",
+                    "text": "عذراً، اللون والمقاس المطلوبان غير متوفرين حالياً. أرسل صورة منتج آخر."}
+        session["variant_id"] = variant["id"]
+        session["size_label"] = variant["size_label"]
+
+    if session.get("customer_weight_kg") is None:
+        size = normalize_order_text(str(session.get("size_label", "")))
+        has_numeric_size = size not in NO_SIZE_LABELS and size.isdigit()
+        weight_index = 0
+        if has_numeric_size and numbers and normalize_order_text(numbers[0]) == size:
+            if not had_variant or len(numbers) > 1:
+                weight_index = 1
+        if len(numbers) > weight_index:
+            try:
+                weight = float(numbers[weight_index])
+            except ValueError:
+                weight = 0
+            if math.isfinite(weight) and weight > 0:
+                session["customer_weight_kg"] = weight
+        if session.get("customer_weight_kg") is None:
+            session["step"] = "details"
+            return {"kind": "reply", "session_mode": "set", "session": session,
+                    "text": "لإكمال الحجز، أرسل وزنك بالكيلوغرام، مثل: 44."}
+
+    session.pop("product_colors", None)
+    if not session.get("customer_name"):
+        session["step"] = "name"
+        return {"kind": "reply", "session_mode": "set", "session": session,
+                "text": "المنتج متوفر. أرسل اسمك فقط لإكمال الطلب."}
+    session.pop("step", None)
+    return {"kind": "order", "session_mode": "clear", "session": session}
+
+
+async def start_whatsapp_product_order(sender: str, barcode: str, caption: str) -> dict:
+    product = await _find_product_from_qr(
+        barcode,
+        "id, owner_id, model_number, name, retail_price, manual_stock_deduction, product_colors(id, color_name, product_variants(id, size_label, stock_qty))",
+    )
+    if not product:
+        return {"kind": "reply", "session_mode": "keep",
+                "text": "المنتج غير مسجل لدينا. أرسل صورة منتج آخر."}
+    customers = await _execute_db_query(
+        supabase_admin.table("orders").select("customer_name")
+        .eq("owner_id", product["owner_id"]).eq("customer_phone", sender)
+        .not_.eq("customer_name", "عميل واتساب").limit(1)
+    )
+    session = {
+        "owner_id": product["owner_id"], "product_id": product["id"],
+        "product_name": product["name"], "model_number": product["model_number"],
+        "retail_price": product["retail_price"],
+        "manual_stock_deduction": product.get("manual_stock_deduction", False),
+        "product_colors": product.get("product_colors", []),
+        "customer_name": customers.data[0].get("customer_name") if customers.data else None,
+        "step": "details",
+    }
+    return advance_whatsapp_order_details(session, caption)
+
+
 def save_whatsapp_order(sender_phone: str, session: dict, message_id: str):
     result = supabase_admin.rpc(
         "create_whatsapp_order",
@@ -1987,94 +2146,34 @@ async def receive_whatsapp_message(request: Request):
                     session = USER_SESSIONS.get(sender_phone, {})
                     if message.get("type") == "image":
                         image = message.get("image", {})
-                        barcode_value = await download_and_decode_whatsapp_image(image.get("id"))
+                        try:
+                            barcode_value = await download_and_decode_whatsapp_image(image.get("id"))
+                        except (httpx.HTTPError, ValueError, RuntimeError) as error:
+                            print("WhatsApp image download failed:", type(error).__name__)
+                            await send_whatsapp_message(
+                                sender_phone, "تعذر تحميل الصورة حالياً، يرجى المحاولة لاحقاً."
+                            )
+                            continue
                         if not barcode_value:
-                            await send_whatsapp_message(
-                                sender_phone,
-                                "لم نتمكن من قراءة باركود المنتج. أرسل صورة واضحة للمنتج واكتب اللون والمقاس في وصف الصورة، مثل: أسود 40.",
-                            )
+                            try:
+                                forward = whatsapp_image_forward_action(image.get("id"))
+                                await send_whatsapp_message(sender_phone, forward["text"])
+                                async with httpx.AsyncClient(timeout=30) as client:
+                                    await send_whatsapp_image(
+                                        client, forward["forward_phone"],
+                                        forward["forward_media_id"], sender_phone,
+                                    )
+                            except (httpx.HTTPError, ValueError, RuntimeError) as error:
+                                print("WhatsApp image forwarding failed:", type(error).__name__)
+                                await send_whatsapp_message(
+                                    sender_phone,
+                                    "تعذر تحويل الصورة للتاجر حالياً، يرجى التواصل معه مباشرة.",
+                                )
                             continue
 
-                        product = await _find_product_from_qr(
-                            barcode_value,
-                            "id, owner_id, model_number, name, retail_price, manual_stock_deduction, product_colors(id, color_name, product_variants(id, size_label, stock_qty))",
+                        action = await start_whatsapp_product_order(
+                            sender_phone, barcode_value, image.get("caption", "")
                         )
-                        if not product:
-                            await send_whatsapp_message(sender_phone, "المنتج غير مسجل لدينا. أرسل صورة منتج آخر.")
-                            continue
-
-                        caption = image.get("caption", "")
-                        color, variant, missing = find_requested_variant(
-                            caption, product.get("product_colors", [])
-                        )
-                        if missing == "color":
-                            await send_whatsapp_message(
-                                sender_phone,
-                                "لم أتعرف على اللون في وصف الصورة. أعد إرسالها مع لون المنتج، وأضف المقاس إذا كان مطلوباً.",
-                            )
-                            continue
-                        if missing == "size":
-                            await send_whatsapp_message(
-                                sender_phone,
-                                f"تعرفت على اللون {color['color_name']}، لكن هذا المنتج له مقاسات. أعد إرسال الصورة واكتب المقاس المطلوب بوضوح.",
-                            )
-                            continue
-                        if missing == "inventory":
-                            await send_whatsapp_message(
-                                sender_phone,
-                                f"لا يوجد مخزون مسجل للون {color['color_name']} حالياً. يرجى التواصل مع التاجر لتحديث المخزون.",
-                            )
-                            continue
-                        if (variant.get("stock_qty") or 0) < 1:
-                            requested_variant = (
-                                f"اللون {color['color_name']} والمقاس {variant['size_label']}"
-                                if normalize_order_text(str(variant.get("size_label", ""))) not in NO_SIZE_LABELS
-                                else f"اللون {color['color_name']}"
-                            )
-                            await send_whatsapp_message(
-                                sender_phone,
-                                f"عذراً، {requested_variant} غير متوفر حالياً. أرسل صورة منتج آخر.",
-                            )
-                            continue
-
-                        known_customer_res = await _execute_db_query(
-                            supabase_admin.table("orders")
-                            .select("customer_name")
-                            .eq("owner_id", product["owner_id"])
-                            .eq("customer_phone", sender_phone)
-                            .not_.eq("customer_name", "عميل واتساب")
-                            .limit(1)
-                        )
-                        customer_name = (
-                            known_customer_res.data[0].get("customer_name")
-                            if known_customer_res.data else None
-                        )
-                        session = {
-                            "owner_id": product["owner_id"],
-                            "product_id": product["id"],
-                            "product_name": product["name"],
-                            "model_number": product["model_number"],
-                            "retail_price": product["retail_price"],
-                            "manual_stock_deduction": product.get(
-                                "manual_stock_deduction",
-                                False,
-                            ),
-                            "variant_id": variant["id"],
-                            "color_name": color["color_name"],
-                            "size_label": (
-                                None
-                                if normalize_order_text(str(variant.get("size_label", ""))) in NO_SIZE_LABELS
-                                else variant["size_label"]
-                            ),
-                            "customer_name": customer_name,
-                        }
-                        if not customer_name:
-                            USER_SESSIONS[sender_phone] = session
-                            await send_whatsapp_message(
-                                sender_phone,
-                                "المنتج متوفر. أرسل اسمك فقط لإكمال الطلب.",
-                            )
-                            continue
                     elif message.get("type") == "text":
                         incoming_text = message.get("text", {}).get("body", "").strip()
                         if is_invoice_request(incoming_text):
@@ -2123,15 +2222,21 @@ async def receive_whatsapp_message(request: Request):
                         if not session:
                             await send_whatsapp_message(
                                 sender_phone,
-                                "لبدء الطلب، أرسل صورة المنتج واكتب اللون في وصفها، وأضف المقاس إذا كان مطلوباً.",
+                                "لبدء الطلب، أرسل صورة المنتج مع اللون والمقاس والوزن، مثل: أسود 25 44.",
                             )
                             continue
-                        if not incoming_text:
-                            await send_whatsapp_message(sender_phone, "أرسل اسمك فقط لإكمال الطلب.")
-                            continue
-                        session["customer_name"] = incoming_text
+                        action = advance_whatsapp_order_details(session, incoming_text)
                     else:
                         continue
+
+                    if action["session_mode"] == "set":
+                        USER_SESSIONS[sender_phone] = action["session"]
+                    if action["kind"] == "reply":
+                        if action["session_mode"] == "clear":
+                            USER_SESSIONS.pop(sender_phone, None)
+                        await send_whatsapp_message(sender_phone, action["text"])
+                        continue
+                    session = action["session"]
 
                     try:
                         order_id = await run_in_threadpool(
@@ -2214,28 +2319,24 @@ def _decode_whatsapp_image(image_bytes: bytes) -> Optional[str]:
 
 
 async def download_and_decode_whatsapp_image(media_id: str) -> Optional[str]:
-    try:
-        media_url_endpoint = f"https://graph.facebook.com/v19.0/{media_id}"
-        headers = {"Authorization": f"Bearer {WHATSAPP_TOKEN}"}
-
-        async with httpx.AsyncClient() as client:
-            res = await client.get(media_url_endpoint, headers=headers)
-            if res.status_code != 200:
-                return None
-
-            media_data = res.json()
-            image_download_url = media_data.get("url")
-            if not image_download_url:
-                return None
-
-            img_res = await client.get(image_download_url, headers=headers)
-            if img_res.status_code != 200:
-                return None
-
-        return await run_in_threadpool(_decode_whatsapp_image, img_res.content)
-    except Exception as e:
-        print("Failed to download or decode WhatsApp image:", repr(e))
-        return None
+    if not isinstance(media_id, str) or not media_id:
+        raise ValueError("WhatsApp image media ID is missing")
+    media_url_endpoint = f"https://graph.facebook.com/v19.0/{media_id}"
+    headers = {"Authorization": f"Bearer {WHATSAPP_TOKEN}"}
+    async with httpx.AsyncClient(timeout=30) as client:
+        res = await client.get(media_url_endpoint, headers=headers)
+        res.raise_for_status()
+        image_download_url = res.json().get("url")
+        if not isinstance(image_download_url, str) or not image_download_url:
+            raise RuntimeError("WhatsApp media URL is missing")
+        async with client.stream("GET", image_download_url, headers=headers) as image:
+            image.raise_for_status()
+            image_bytes = bytearray()
+            async for chunk in image.aiter_bytes():
+                image_bytes.extend(chunk)
+                if len(image_bytes) > MAX_SCAN_IMAGE_BYTES:
+                    raise ValueError("WhatsApp image exceeds the size limit")
+    return await run_in_threadpool(_decode_whatsapp_image, bytes(image_bytes))
 
 
 # ==================== ادارة الطلبات ====================
