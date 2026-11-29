@@ -22,6 +22,7 @@ from fastapi import (
     UploadFile,
 
 )
+from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, EmailStr
 from supabase import create_client, Client, ClientOptions
@@ -45,6 +46,28 @@ from reportlab.pdfgen import canvas
 load_dotenv()
 
 app = FastAPI(title="Auth API with Supabase")
+
+
+class BarcodeValidationError(HTTPException):
+    """Error returned when the generated barcode cannot be read reliably."""
+
+
+@app.exception_handler(BarcodeValidationError)
+async def barcode_validation_error_handler(
+    request: Request,
+    exc: BarcodeValidationError,
+):
+    message = str(exc.detail)
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={
+            "status": "error",
+            "message": message,
+            "detail": message,
+        },
+    )
+
+
 # ==================== تخزين جلسات محادثات الواتساب المؤقتة ====================
 USER_SESSIONS = {}
 
@@ -534,6 +557,20 @@ def _check_qr_image_size(image_bytes: bytes, qr_data: str) -> None:
         _qr_image_for_size(qr_data, image.size)
 
 
+def _validate_qr_image_sync(image_bytes: bytes, qr_data: str) -> None:
+    _check_qr_image_size(image_bytes, qr_data)
+    processed_bytes = _apply_qr_overlay_sync(image_bytes, qr_data)
+    decoded_value = _decode_whatsapp_image(processed_bytes)
+    if decoded_value != qr_data:
+        raise BarcodeValidationError(
+            status_code=400,
+            detail=(
+                "تعذر قراءة الباركود من الصورة بعد تجهيزه. "
+                "استخدم صورة أوضح وبأبعاد أكبر ثم حاول مجدداً"
+            ),
+        )
+
+
 def _apply_qr_overlay_sync(image_bytes: bytes, qr_data: str) -> bytes:
     base_image = Image.open(io.BytesIO(image_bytes)).convert("RGBA")
     base_w, base_h = base_image.size
@@ -569,8 +606,26 @@ async def _check_uploaded_qr_images(form: Any, color_count: int, qr_data: str) -
     for image in images:
         if hasattr(image, "filename") and image.filename:
             content = await image.read()
-            await run_in_threadpool(_check_qr_image_size, content, qr_data)
-            await image.seek(0)
+            try:
+                await run_in_threadpool(
+                    _validate_qr_image_sync,
+                    content,
+                    qr_data,
+                )
+            except BarcodeValidationError:
+                raise
+            except HTTPException as error:
+                raise BarcodeValidationError(
+                    status_code=error.status_code,
+                    detail=error.detail,
+                ) from error
+            except (OSError, ValueError) as error:
+                raise BarcodeValidationError(
+                    status_code=400,
+                    detail="ملف الصورة غير صالح أو لا يمكن قراءة الباركود منه",
+                ) from error
+            finally:
+                await image.seek(0)
 
 
 # ==================== جلب المنتجات ====================
