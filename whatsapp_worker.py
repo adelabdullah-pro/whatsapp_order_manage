@@ -1,0 +1,340 @@
+import asyncio
+import io
+import logging
+from typing import Any
+
+import httpx
+from PIL import Image, UnidentifiedImageError
+from starlette.concurrency import run_in_threadpool
+
+import main
+
+
+log = logging.getLogger("whatsapp_worker")
+MAX_IMAGE_PIXELS = 25_000_000
+IMAGE_CONCURRENCY = 2
+INBOX_CONCURRENCY = 4
+OUTBOX_CONCURRENCY = 2
+POLL_SECONDS = 2
+LEASE_RENEW_SECONDS = 30
+
+
+class UnusableImageError(Exception):
+    pass
+
+
+async def rpc(name: str, params: dict | None = None) -> Any:
+    response = await main._execute_db_query(main.supabase_admin.rpc(name, params or {}))
+    return response.data
+
+
+def _check_image_dimensions(image_bytes: bytes) -> None:
+    try:
+        with Image.open(io.BytesIO(image_bytes)) as image:
+            if image.width * image.height > MAX_IMAGE_PIXELS:
+                raise UnusableImageError("Image dimensions exceed the limit")
+    except (UnidentifiedImageError, OSError, Image.DecompressionBombError) as error:
+        raise UnusableImageError("Invalid image") from error
+
+
+async def decode_image(client: httpx.AsyncClient, media_id: str) -> str | None:
+    if not media_id:
+        raise UnusableImageError("Missing media ID")
+    headers = {"Authorization": f"Bearer {main.WHATSAPP_TOKEN}"}
+    response = await client.get(
+        f"https://graph.facebook.com/v19.0/{media_id}", headers=headers
+    )
+    if response.status_code == 404:
+        raise UnusableImageError("Media is unavailable")
+    response.raise_for_status()
+    media_url = response.json().get("url")
+    if not isinstance(media_url, str) or not media_url:
+        raise RuntimeError("WhatsApp media URL is missing")
+
+    image = bytearray()
+    async with client.stream("GET", media_url, headers=headers) as download:
+        if download.status_code == 404:
+            raise UnusableImageError("Media is unavailable")
+        download.raise_for_status()
+        async for chunk in download.aiter_bytes():
+            image.extend(chunk)
+            if len(image) > main.MAX_SCAN_IMAGE_BYTES:
+                raise UnusableImageError("Image exceeds the size limit")
+    image_bytes = bytes(image)
+    await run_in_threadpool(_check_image_dimensions, image_bytes)
+    return await run_in_threadpool(main._decode_whatsapp_image, image_bytes)
+
+
+def reply(text: str, session_mode: str = "keep", session: dict | None = None) -> dict:
+    action: dict[str, Any] = {"kind": "reply", "session_mode": session_mode, "text": text}
+    if session is not None:
+        action["session"] = session
+    return action
+
+
+def _pending_product_orders(session: dict) -> list:
+    pending = session.get("pending_product_orders", [])
+    if not isinstance(pending, list) or any(
+        not isinstance(item, dict)
+        or not isinstance(item.get("session"), dict)
+        or not item["session"].get("product_id")
+        or not isinstance(item.get("text"), str)
+        or not item["text"]
+        for item in pending
+    ):
+        raise RuntimeError("Invalid pending WhatsApp product orders")
+    return pending
+
+
+def _continue_pending_product(action: dict, session: dict) -> dict:
+    pending = _pending_product_orders(session)
+    if not pending or (action.get("kind") != "order" and action.get("session_mode") != "clear"):
+        return action
+
+    next_session = dict(pending[0]["session"])
+    next_text = pending[0]["text"]
+    if (
+        action.get("kind") == "order"
+        and not next_session.get("customer_name")
+        and action["session"].get("customer_name")
+        and action["session"].get("owner_id")
+        and action["session"].get("owner_id") == next_session.get("owner_id")
+    ):
+        next_session["customer_name"] = action["session"]["customer_name"]
+        if next_session.get("step") == "name":
+            next_session["step"] = "details"
+            next_session.pop("awaiting_detail", None)
+            next_session.pop("last_detail_question", None)
+            next_action = main.advance_whatsapp_structured_order(
+                next_session, {}, allow_order=False,
+            )
+            next_session = next_action["session"]
+            next_text = next_action["text"]
+            history = next_session.get("conversation_history", [])
+            if (
+                isinstance(history, list) and history and isinstance(history[-1], dict)
+                and history[-1].get("role") == "assistant"
+            ):
+                next_session["conversation_history"] = history[:-1] + [
+                    {"role": "assistant", "content": next_text}
+                ]
+    if len(pending) > 1:
+        next_session["pending_product_orders"] = pending[1:]
+    else:
+        next_session.pop("pending_product_orders", None)
+    continuation = f"المنتج التالي: {next_session.get('product_name') or 'المنتج المحدد'}. {next_text}"
+    if action.get("kind") == "order":
+        return {**action, "session_mode": "set", "next_session": next_session,
+                "next_text": continuation}
+    return {**action, "session_mode": "set", "session": next_session,
+            "text": action["text"] + "\n\n" + continuation}
+
+
+async def plan_message(
+    job: dict, client: httpx.AsyncClient, image_slots: asyncio.Semaphore
+) -> dict:
+    message = job["message"]
+    sender = job["sender_phone"]
+    session_response = await main._execute_db_query(
+        main.supabase_admin.table("whatsapp_sessions")
+        .select("session").eq("sender_phone", sender).limit(1)
+    )
+    session = session_response.data[0]["session"] if session_response.data else {}
+    pending = _pending_product_orders(session)
+
+    if message.get("type") == "image":
+        image = message.get("image") or {}
+        try:
+            async with image_slots:
+                barcode = await decode_image(client, image.get("id"))
+        except UnusableImageError:
+            return reply("تعذر قراءة الصورة. يرجى إرسال صورة واضحة وصالحة.")
+        if not barcode:
+            try:
+                return await main.whatsapp_image_forward_action(image.get("id"))
+            except main.WhatsAppForwardingConfigurationError as error:
+                log.error("WhatsApp forwarding configuration error: %s", error)
+                return reply("تعذر تحويل الصورة للتاجر حالياً، يرجى التواصل معه مباشرة.")
+        action = await main.start_whatsapp_product_order(
+            sender, barcode, image.get("caption", ""),
+            None if session.get("product_id") else session.get("conversation_history"),
+        )
+        if not session.get("product_id"):
+            return action
+        if action.get("kind") == "order":
+            return {
+                **action, "session_mode": "set", "next_session": session,
+                "next_text": "ما زلنا نكمل طلب المنتج السابق.",
+            }
+        if (
+            action.get("kind") == "reply" and action.get("session_mode") == "set"
+            and action.get("session", {}).get("product_id")
+        ):
+            updated = dict(session)
+            updated["pending_product_orders"] = pending + [
+                {"session": action["session"], "text": action["text"]}
+            ]
+            return reply(
+                "حفظت صورة المنتج في الانتظار. لنكمل المنتج الحالي أولاً.",
+                session_mode="set", session=updated,
+            )
+        if action.get("session_mode") == "clear":
+            return {**action, "session_mode": "keep"}
+        return action
+
+    if message.get("type") == "text":
+        incoming_text = (message.get("text") or {}).get("body", "").strip()
+        if not main.openai_client and main.is_invoice_request(incoming_text):
+            return await main.plan_whatsapp_invoice(sender, session)
+        if (
+            pending and not main.openai_client
+            and incoming_text.casefold() not in {"إلغاء", "الغاء", "cancel", "reset"}
+        ):
+            return reply(
+                "تعذر تحليل تفاصيل المنتجات المنتظرة حالياً. يرجى التواصل مع التاجر."
+            )
+        action = await main.process_whatsapp_text(sender, session, incoming_text)
+        return _continue_pending_product(action, session)
+    return {"kind": "ignore", "session_mode": "keep"}
+
+
+async def deliver_outbox(job: dict, client: httpx.AsyncClient) -> None:
+    if job["kind"] == "text":
+        if not job.get("customer_notified"):
+            response = await client.post(
+                f"https://graph.facebook.com/v19.0/{main.PHONE_NUMBER_ID}/messages",
+                headers={"Authorization": f"Bearer {main.WHATSAPP_TOKEN}"},
+                json={
+                    "messaging_product": "whatsapp", "to": job["sender_phone"],
+                    "type": "text", "text": {"body": job["text_body"]},
+                },
+            )
+            response.raise_for_status()
+            if job.get("forward_media_id"):
+                marked = await rpc("mark_whatsapp_outbox_notified", {
+                    "p_message_id": job["message_id"],
+                    "p_lease_token": job["lease_token"],
+                })
+                if marked is not True:
+                    raise RuntimeError("WhatsApp notification lease lost")
+        if job.get("forward_media_id"):
+            await main.send_whatsapp_image(
+                client, job["forward_phone"], job["forward_media_id"],
+                job["sender_phone"],
+            )
+        return
+    if job["kind"] == "document":
+        invoice_data = await run_in_threadpool(
+            main.load_customer_invoice_pdf, str(job["invoice_id"]), str(job["owner_id"])
+        )
+        if not invoice_data:
+            raise RuntimeError("Invoice not found")
+        invoice, _, pdf = invoice_data
+        sent = await main.send_whatsapp_document(
+            job["sender_phone"], pdf, f"invoice_{str(invoice['id'])[:8]}.pdf",
+            f"فاتورة حجوزاتك رقم {str(invoice['id'])[:8]}",
+        )
+        if not sent:
+            raise RuntimeError("WhatsApp document delivery failed")
+        return
+    raise ValueError("Unknown outgoing message type")
+
+
+async def renew_lease(kind: str, job: dict, lost: asyncio.Event) -> None:
+    name = "renew_whatsapp_message_lease" if kind == "inbox" else "renew_whatsapp_outbox_lease"
+    while True:
+        await asyncio.sleep(LEASE_RENEW_SECONDS)
+        try:
+            renewed = await rpc(name, {
+                "p_message_id": job["message_id"], "p_lease_token": job["lease_token"],
+            })
+            if renewed is not True:
+                log.error("WhatsApp %s lease was lost", kind)
+                lost.set()
+                return
+        except Exception as error:
+            log.error("WhatsApp %s lease renewal failed: %s", kind, type(error).__name__)
+            lost.set()
+            return
+
+
+async def process_claim(
+    kind: str, job: dict, client: httpx.AsyncClient, image_slots: asyncio.Semaphore
+) -> None:
+    lost = asyncio.Event()
+    heartbeat = asyncio.create_task(renew_lease(kind, job, lost))
+    params = {"p_message_id": job["message_id"], "p_lease_token": job["lease_token"]}
+    try:
+        if kind == "inbox":
+            action = await plan_message(job, client, image_slots)
+            if lost.is_set():
+                raise RuntimeError("Processing lease lost")
+            completed = await rpc("finish_whatsapp_message", {**params, "p_action": action})
+        else:
+            renewed = await rpc("renew_whatsapp_outbox_lease", params)
+            if renewed is not True or lost.is_set():
+                raise RuntimeError("Delivery lease lost")
+            await deliver_outbox(job, client)
+            if lost.is_set():
+                raise RuntimeError("Delivery lease lost after sending")
+            completed = await rpc("finish_whatsapp_outbox", params)
+        if completed is not True:
+            raise RuntimeError("WhatsApp completion rejected")
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:
+        log.error("WhatsApp %s processing failed: %s", kind, type(error).__name__)
+        failure_rpc = "fail_whatsapp_message" if kind == "inbox" else "fail_whatsapp_outbox"
+        try:
+            recorded = await rpc(failure_rpc, {**params, "p_error": type(error).__name__})
+            if recorded is not True:
+                log.error("WhatsApp %s failure could not be recorded: lease lost", kind)
+        except Exception as record_error:
+            log.error("WhatsApp %s failure recording failed: %s", kind, type(record_error).__name__)
+    finally:
+        heartbeat.cancel()
+        await asyncio.gather(heartbeat, return_exceptions=True)
+
+
+async def consume(kind: str, client: httpx.AsyncClient, image_slots: asyncio.Semaphore) -> None:
+    claim_rpc = "claim_whatsapp_message" if kind == "inbox" else "claim_whatsapp_outbox"
+    while True:
+        try:
+            job = await rpc(claim_rpc)
+            if job is None:
+                await asyncio.sleep(POLL_SECONDS)
+                continue
+            if not isinstance(job, dict) or not job.get("message_id") or not job.get("lease_token"):
+                raise RuntimeError("Invalid WhatsApp claim response")
+            await process_claim(kind, job, client, image_slots)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            log.error("WhatsApp %s consumer failed: %s", kind, type(error).__name__)
+            await asyncio.sleep(POLL_SECONDS)
+
+
+async def run_worker() -> None:
+    if not main.WHATSAPP_TOKEN or not main.PHONE_NUMBER_ID:
+        raise RuntimeError("WhatsApp worker requires WHATSAPP_TOKEN and PHONE_NUMBER_ID")
+    for table, field in (
+        ("whatsapp_inbox", "sequence_id"),
+        ("whatsapp_outbox", "sequence_id, forward_media_id, forward_phone, customer_notified"),
+        ("whatsapp_sessions", "sender_phone"),
+        ("orders", "customer_weight_kg"),
+        ("store_settings", "phone"),
+    ):
+        await main._execute_db_query(main.supabase_admin.table(table).select(field).limit(1))
+    image_slots = asyncio.Semaphore(IMAGE_CONCURRENCY)
+    limits = httpx.Limits(max_connections=20, max_keepalive_connections=10)
+    async with httpx.AsyncClient(timeout=30, limits=limits) as client:
+        log.info("WhatsApp worker started; database tables are accessible")
+        await asyncio.gather(
+            *(consume("inbox", client, image_slots) for _ in range(INBOX_CONCURRENCY)),
+            *(consume("outbox", client, image_slots) for _ in range(OUTBOX_CONCURRENCY)),
+        )
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO)
+    asyncio.run(run_worker())
