@@ -1948,6 +1948,10 @@ _WHATSAPP_ANALYSIS_SCHEMA = {
                 "cancel_current_order", "contact_merchant", "no_action",
             ],
         },
+        "product_target": {
+            "type": "string",
+            "enum": ["current", "pending", "unclear", "none"],
+        },
         "clarity": {"type": "string", "enum": ["clear", "ambiguous", "insufficient"]},
         "ambiguity_reason": {
             "type": "string",
@@ -1959,7 +1963,8 @@ _WHATSAPP_ANALYSIS_SCHEMA = {
         "reply_style": {"type": "string", "enum": ["neutral", "friendly"]},
     },
     "required": [
-        "intent", "extracted", "proposed_action", "clarity", "ambiguity_reason", "confidence",
+        "intent", "extracted", "proposed_action", "product_target",
+        "clarity", "ambiguity_reason", "confidence",
         "needs_clarification", "clarification_question", "reply_style",
     ],
     "additionalProperties": False,
@@ -2006,6 +2011,13 @@ async def analyze_whatsapp_message(text: str, session: dict) -> dict:
                 for color in session.get("product_colors", [])
             ],
         } if session.get("product_id") else None,
+        "waiting_products": [
+            {
+                "name": item["session"].get("product_name"),
+                "model_number": item["session"].get("model_number"),
+            }
+            for item in session.get("pending_product_orders", [])
+        ],
         "recent_conversation": history[-10:] if isinstance(history, list) else [],
         "customer_message": text,
     }
@@ -2032,6 +2044,10 @@ async def analyze_whatsapp_message(text: str, session: dict) -> dict:
                     "يتضح هل يريد إضافة مقاس أو استبداله فاطلب توضيحاً. "
                     "إذا طلب ألواناً مختلفة لمقاسات مختلفة، فلا تفترض أن لوناً واحداً "
                     "ينطبق عليها، وحدد needs_clarification وunclear_message. "
+                    "حدد product_target: current للمنتج الجاري، بما في ذلك الإجابة "
+                    "عن سؤاله الأخير؛ pending إذا أشار إلى منتج في waiting_products؛ "
+                    "unclear إذا لم يتحدد المقصود؛ وnone لما لا يتعلق بمنتج. "
+                    "لا تنقل مواصفات منتج منتظر إلى المنتج الجاري. "
                     "اترك size_items فارغة إذا لم يذكر أو يعدل المقاسات في الرسالة. "
                     "إذا لم يكن المقصود واضحاً "
                     "فحدد needs_clarification واقترح سؤالاً قصيراً مناسباً. "
@@ -2071,6 +2087,7 @@ async def analyze_whatsapp_message(text: str, session: dict) -> dict:
         or analysis.get("intent") not in _WHATSAPP_INTENTS
         or not isinstance(analysis.get("extracted"), dict)
         or analysis.get("proposed_action") not in _WHATSAPP_ACTIONS
+        or analysis.get("product_target") not in {"current", "pending", "unclear", "none"}
         or analysis.get("clarity") not in {"clear", "ambiguous", "insufficient"}
         or analysis.get("ambiguity_reason") not in {
             "none", "missing_order_details", "unclear_message",
@@ -2548,7 +2565,23 @@ async def process_whatsapp_text(sender: str, session: dict, text: str) -> dict:
         or analysis.get("clarity", "clear") != "clear"
         or analysis.get("ambiguity_reason", "none") != "none"
     )
-    if intent == "clarification_request" or (
+    if (
+        session.get("pending_product_orders")
+        and intent in {
+            "purchase", "quantity", "color", "size", "customer_details",
+            "order_confirmation", "order_change", "order_cancel",
+            "product_inquiry", "availability",
+        }
+        and analysis.get("product_target", "current") != "current"
+    ):
+        action = {
+            "kind": "reply", "session_mode": "keep",
+            "text": (
+                "نكمل المنتج الحالي أولاً. لم أسجل تفاصيل المنتج المنتظر؛ "
+                "أرسلها عندما نبدأ طلبه."
+            ),
+        }
+    elif intent == "clarification_request" or (
         asked_detail and normalized_text in {
             "ماذا تقصد", "ما تقصد", "ايش تقصد", "وش تقصد",
             "ما قصدك", "كيف يعني", "ما فهمت",
