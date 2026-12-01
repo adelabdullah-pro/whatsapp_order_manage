@@ -6,8 +6,10 @@ import hmac
 import io
 import logging
 import re
+import secrets
 import unicodedata
 import math
+from dataclasses import dataclass
 from urllib.parse import urlparse
 from uuid import UUID, uuid4
 from bidi.algorithm import get_display
@@ -49,6 +51,7 @@ load_dotenv()
 
 app = FastAPI(title="Auth API with Supabase")
 whatsapp_text_log = logging.getLogger("uvicorn.error.whatsapp_text")
+store_member_logger = logging.getLogger("uvicorn.error.store_members")
 
 
 class BarcodeValidationError(HTTPException):
@@ -196,6 +199,41 @@ class PasswordChangeSchema(BaseModel):
     new_password: str
 
 
+STORE_PERMISSION_LABELS = {
+    "dashboard.view": "عرض لوحة التحكم",
+    "reports.view": "عرض التقارير",
+    "orders.view": "عرض الطلبات",
+    "orders.change_status": "تغيير حالة الطلب",
+    "orders.receive_basket": "تأكيد استلام السلة",
+    "orders.update_payment": "تحديث حالة الدفع",
+    "pos.sell": "إتمام البيع",
+    "products.view": "عرض المنتجات",
+    "products.create": "إضافة المنتجات",
+    "products.edit": "تعديل المنتجات",
+    "products.archive": "أرشفة المنتجات",
+    "settings.view": "عرض إعدادات المتجر",
+    "settings.edit": "تعديل إعدادات المتجر",
+}
+STORE_PERMISSION_IMPLICATIONS = {
+    "products.create": {"products.view"},
+    "products.edit": {"products.view"},
+    "products.archive": {"products.view"},
+    "pos.sell": {"products.view", "settings.view"},
+    "orders.change_status": {"orders.view"},
+    "orders.receive_basket": {"orders.view"},
+    "orders.update_payment": {"orders.view"},
+    "settings.edit": {"settings.view"},
+}
+
+
+@dataclass(frozen=True)
+class StoreAccess:
+    user_id: str
+    owner_id: str
+    is_owner: bool
+    permissions: frozenset[str]
+
+
 # ==================== مسارات المصادقة ====================
 
 @app.post("/api/login")
@@ -206,32 +244,42 @@ async def login(credentials: LoginSchema, http_response: Response):
             "email": credentials.email,
             "password": credentials.password
         })
-
-        if not response.session or not response.user:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="تعذر إنشاء جلسة تسجيل الدخول"
-            )
-
-        return {
-            "status": "success",
-            "message": "تم تسجيل الدخول بنجاح",
-            "access_token": response.session.access_token,
-            "refresh_token": response.session.refresh_token,
-            "user": {
-                "id": response.user.id,
-                "email": response.user.email
-            }
-        }
-
-    except HTTPException:
-        raise
-
     except Exception:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="فشل تسجيل الدخول، تحقق من البريد الإلكتروني وكلمة المرور"
         )
+    if not response.session or not response.user:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="تعذر إنشاء جلسة تسجيل الدخول"
+        )
+
+    try:
+        membership = await run_in_threadpool(
+            _get_store_membership,
+            str(response.user.id),
+        )
+    except Exception as error:
+        store_member_logger.exception("Failed to load membership after login")
+        raise HTTPException(status_code=503, detail="تعذر التحقق من عضوية المتجر") from error
+    if not membership or membership.get("is_active") is not True:
+        raise HTTPException(
+            status_code=403,
+            detail="هذا الحساب غير مفعّل للوصول إلى المتجر",
+        )
+
+    return {
+        "status": "success",
+        "message": "تم تسجيل الدخول بنجاح",
+        "access_token": response.session.access_token,
+        "refresh_token": response.session.refresh_token,
+        "user": {
+            "id": response.user.id,
+            "email": response.user.email
+        },
+        "must_change_password": membership.get("must_change_password") is True,
+    }
 
 
 @app.post("/api/auth/refresh")
@@ -339,7 +387,123 @@ async def get_current_user_id(
             detail=f"فشل التحقق من التوكن: {str(e)}"
         )
 
-    
+
+def _get_store_membership(user_id: str) -> Optional[dict]:
+    result = (
+        supabase_admin.table("store_members")
+        .select("user_id, owner_id, is_owner, is_active, must_change_password, permissions")
+        .eq("user_id", user_id)
+        .limit(1)
+        .execute()
+    )
+    return result.data[0] if result.data else None
+
+
+async def get_store_access(
+    request: Request,
+    user_id: str = Depends(get_current_user_id),
+) -> StoreAccess:
+    try:
+        membership = await run_in_threadpool(_get_store_membership, user_id)
+    except Exception as error:
+        store_member_logger.exception("Failed to load store membership")
+        raise HTTPException(
+            status_code=503,
+            detail="تعذر التحقق من عضوية المتجر. تحقق من تطبيق ترحيل صلاحيات المستخدمين.",
+        ) from error
+
+    if not membership:
+        raise HTTPException(status_code=403, detail="لا توجد عضوية نشطة لهذا الحساب")
+    if membership.get("is_active") is not True:
+        raise HTTPException(status_code=403, detail="تم تعطيل عضويتك في المتجر")
+    if membership.get("must_change_password") is True:
+        raise HTTPException(
+            status_code=403,
+            detail="غيّر كلمة المرور المؤقتة قبل استخدام المتجر",
+        )
+
+    owner_id = membership.get("owner_id")
+    is_owner = membership.get("is_owner") is True
+    raw_permissions = membership.get("permissions")
+    if (
+        not isinstance(owner_id, str)
+        or (is_owner and owner_id != user_id)
+        or not isinstance(raw_permissions, list)
+        or any(
+            not isinstance(permission, str)
+            or permission not in STORE_PERMISSION_LABELS
+            for permission in raw_permissions
+        )
+    ):
+        store_member_logger.error("Invalid store membership data for user %s", user_id)
+        raise HTTPException(status_code=503, detail="بيانات عضوية المتجر غير صالحة")
+
+    access = StoreAccess(
+        user_id=user_id,
+        owner_id=owner_id,
+        is_owner=is_owner,
+        permissions=frozenset(raw_permissions),
+    )
+    request.state.store_access = access
+    return access
+
+
+def require_store_permission(permission: str):
+    if permission not in STORE_PERMISSION_LABELS:
+        raise ValueError(f"Unknown store permission: {permission}")
+
+    async def dependency(
+        access: StoreAccess = Depends(get_store_access),
+    ) -> str:
+        has_permission = permission in access.permissions or any(
+            permission in implied
+            for granted, implied in STORE_PERMISSION_IMPLICATIONS.items()
+            if granted in access.permissions
+        )
+        if not access.is_owner and not has_permission:
+            raise HTTPException(status_code=403, detail="ليست لديك صلاحية لهذا الإجراء")
+        return access.owner_id
+
+    return dependency
+
+
+async def require_store_owner(
+    access: StoreAccess = Depends(get_store_access),
+) -> StoreAccess:
+    if not access.is_owner:
+        raise HTTPException(status_code=403, detail="إدارة المستخدمين متاحة لمالك المتجر فقط")
+    return access
+
+
+async def require_store_owner_id(
+    access: StoreAccess = Depends(require_store_owner),
+) -> str:
+    return access.owner_id
+
+
+@app.middleware("http")
+async def audit_store_mutations(request: Request, call_next):
+    response = await call_next(request)
+    access = getattr(request.state, "store_access", None)
+    if (
+        isinstance(access, StoreAccess)
+        and request.method in {"POST", "PUT", "PATCH", "DELETE"}
+        and request.url.path.startswith("/api/")
+    ):
+        try:
+            await _execute_db_query(
+                supabase_admin.table("store_member_activity").insert({
+                    "owner_id": access.owner_id,
+                    "actor_user_id": access.user_id,
+                    "method": request.method,
+                    "path": request.url.path,
+                    "response_status": response.status_code,
+                })
+            )
+        except Exception:
+            store_member_logger.exception("Failed to record store member activity")
+            response.headers["X-Store-Audit-Status"] = "unavailable"
+    return response
 
 @app.get("/api/auth/me")
 async def auth_me(
@@ -485,6 +649,27 @@ async def change_account_password(
             raise HTTPException(status_code=401, detail="انتهت الجلسة أو تعذر التحقق منها، سجل الدخول مجدداً")
         print("Password update failed:", result.status_code)
         raise HTTPException(status_code=503, detail="تعذر تغيير كلمة المرور، تحقق من إعدادات الحساب وحاول مجدداً")
+
+    membership = await run_in_threadpool(_get_store_membership, user_id)
+    if membership and membership.get("must_change_password") is True:
+        try:
+            cleared = await _execute_db_query(
+                supabase_admin.table("store_members")
+                .update({
+                    "must_change_password": False,
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                })
+                .eq("user_id", user_id)
+                .select("user_id")
+            )
+            if not cleared.data:
+                raise RuntimeError("Initial password requirement was not cleared")
+        except Exception as error:
+            store_member_logger.exception("Failed to clear initial password requirement")
+            raise HTTPException(
+                status_code=503,
+                detail="تغيّرت كلمة المرور، لكن تعذر تفعيل الحساب؛ أعد المحاولة أو تواصل مع مالك المتجر",
+            ) from error
     return {"message": "تم تغيير كلمة المرور بنجاح"}
 
 
@@ -504,14 +689,16 @@ def _merchant_identity(user_id: str) -> Optional[str]:
 
 
 @app.get("/api/merchant-identity")
-def get_merchant_identity(user_id: str = Depends(get_current_user_id)):
+def get_merchant_identity(
+    user_id: str = Depends(require_store_permission("settings.view")),
+):
     return {"merchant_name": _merchant_identity(user_id)}
 
 
 @app.post("/api/merchant-identity")
 def create_merchant_identity(
     identity: MerchantIdentitySchema,
-    user_id: str = Depends(get_current_user_id),
+    user_id: str = Depends(require_store_owner_id),
 ):
     name = identity.merchant_name.strip()
     if not name or len(name) > 100:
@@ -688,7 +875,7 @@ def get_products(
     model_number: Optional[str] = None,
     limit: Optional[int] = None,
     offset: int = 0,
-    user_id: str = Depends(get_current_user_id),
+    user_id: str = Depends(require_store_permission("products.view")),
 ):
     try:
         if offset < 0 or (limit is not None and not 1 <= limit <= 999):
@@ -818,7 +1005,7 @@ def _product_color_name(value) -> str:
 @app.post("/api/products/with-images")
 async def add_product_with_images(
     request: Request,
-    user_id: str = Depends(get_current_user_id)
+    user_id: str = Depends(require_store_permission("products.create"))
 ):
     product_id = str(uuid4())
     write_token = None
@@ -1056,7 +1243,7 @@ async def add_product_with_images(
 @app.get("/api/product-images")
 def get_product_images(
     product_ids: Optional[str] = None,
-    user_id: str = Depends(get_current_user_id)
+    user_id: str = Depends(require_store_permission("products.view"))
 ):
     try:
         requested_product_ids = None
@@ -3182,7 +3369,7 @@ async def prepare_customer_invoice(owner_id: str, customer_phone: str):
 @app.post("/api/invoices/customer")
 async def create_customer_invoice_endpoint(
     request_data: CustomerInvoiceRequest,
-    user_id: str = Depends(get_current_user_id),
+    user_id: str = Depends(require_store_permission("pos.sell")),
 ):
     try:
         customer_phone = request_data.customer_phone.strip()
@@ -3235,7 +3422,7 @@ async def create_customer_invoice_endpoint(
 @app.get("/api/invoices/{invoice_id}/pdf")
 def get_customer_invoice_pdf(
     invoice_id: str,
-    user_id: str = Depends(get_current_user_id),
+    user_id: str = Depends(require_store_permission("orders.view")),
 ):
     try:
         invoice_data = load_customer_invoice_pdf(invoice_id, user_id)
@@ -3548,7 +3735,7 @@ def _validate_customer_basket_key(basket_key: str) -> str:
 @app.get("/api/customer-baskets/slot")
 def get_customer_basket_slot(
     basket_key: str,
-    user_id: str = Depends(get_current_user_id),
+    user_id: str = Depends(require_store_permission("orders.view")),
 ):
     normalized_key = _validate_customer_basket_key(basket_key)
     try:
@@ -3570,7 +3757,7 @@ def get_customer_basket_slot(
 @app.put("/api/customer-baskets/slot")
 def update_customer_basket_slot(
     data: CustomerBasketSlotUpdate,
-    user_id: str = Depends(get_current_user_id),
+    user_id: str = Depends(require_store_permission("orders.change_status")),
 ):
     normalized_key = _validate_customer_basket_key(data.basket_key)
     slot_number = data.slot_number.strip() if data.slot_number else ""
@@ -3633,7 +3820,7 @@ def get_orders(
     status: Optional[str] = None, 
     search: Optional[str] = None, 
     limit: int = 50,
-    user_id: str = Depends(get_current_user_id),
+    user_id: str = Depends(require_store_permission("orders.view")),
     offset: int = 0,
     customer_phone: Optional[str] = None,
     order_id: Optional[str] = None,
@@ -3716,7 +3903,7 @@ def get_orders(
 @app.get("/api/orders/{order_id}")
 def get_order_details(
     order_id: str,
-    user_id: str = Depends(get_current_user_id)
+    user_id: str = Depends(require_store_permission("orders.view"))
 ):
     try:
         # استخدام supabase_admin لتجاوز RLS
@@ -3768,7 +3955,7 @@ def get_order_details(
 def update_order_status(
     order_id: str,
     data: OrderStatusUpdate,
-    user_id: str = Depends(get_current_user_id)
+    user_id: str = Depends(require_store_permission("orders.change_status"))
 ):
     if data.new_status == "new":
         raise HTTPException(status_code=422, detail="حالة الطلب جديد لم تعد متاحة")
@@ -3821,7 +4008,7 @@ def update_order_status(
 @app.put("/api/customer-baskets/status")
 def update_customer_basket_status(
     data: BasketStatusUpdate,
-    user_id: str = Depends(get_current_user_id),
+    user_id: str = Depends(require_store_permission("orders.receive_basket")),
 ):
     if not data.order_ids or len(data.order_ids) > 100:
         raise HTTPException(status_code=422, detail="يجب تحديد طلبات السلة")
@@ -3886,7 +4073,7 @@ class OrderPaymentUpdate(BaseModel):
 def update_order_payment(
     order_id: str,
     data: OrderPaymentUpdate,
-    user_id: str = Depends(get_current_user_id),
+    user_id: str = Depends(require_store_permission("orders.update_payment")),
 ):
     try:
         current = (
@@ -3952,7 +4139,7 @@ class CreateOrderSchema(BaseModel):
 @app.post("/api/orders")
 def create_order(
     order_data: CreateOrderSchema,
-    user_id: str = Depends(get_current_user_id)
+    user_id: str = Depends(require_store_permission("pos.sell"))
 ):
     if order_data.status == "new":
         raise HTTPException(status_code=422, detail="حالة الطلب جديد لم تعد متاحة")
@@ -4023,9 +4210,327 @@ class StoreSettingsSchema(BaseModel):
     low_stock_threshold: Optional[int] = 3
     card_density: Optional[Literal["normal", "compact", "extra_compact"]] = None
 
+
+class StoreMemberCreateSchema(BaseModel):
+    email: EmailStr
+    permissions: List[str]
+
+
+class StoreMemberPermissionsSchema(BaseModel):
+    permissions: List[str]
+
+
+class StoreMemberActiveSchema(BaseModel):
+    is_active: bool
+
+
+def _validated_store_permissions(permissions: List[str]) -> List[str]:
+    if len(permissions) != len(set(permissions)):
+        raise HTTPException(status_code=422, detail="تحتوي الصلاحيات على قيم مكررة")
+    invalid = [item for item in permissions if item not in STORE_PERMISSION_LABELS]
+    if invalid:
+        raise HTTPException(status_code=422, detail="تحتوي الصلاحيات على قيم غير مدعومة")
+    return sorted(permissions)
+
+
+def _store_member_admin_headers() -> dict:
+    return {
+        "apikey": SUPABASE_KEY,
+        "Authorization": f"Bearer {SUPABASE_SERVICE_ROLE_KEY}",
+        "Content-Type": "application/json",
+    }
+
+
+async def _delete_supabase_auth_user(user_id: str) -> None:
+    async with httpx.AsyncClient(timeout=15) as client:
+        response = await client.delete(
+            f"{SUPABASE_URL.rstrip('/')}/auth/v1/admin/users/{user_id}",
+            headers=_store_member_admin_headers(),
+        )
+    if response.status_code not in (200, 204):
+        raise RuntimeError(f"Supabase user cleanup failed with {response.status_code}")
+
+
+@app.get("/api/team/access")
+def get_team_access(
+    response: Response,
+    access: StoreAccess = Depends(get_store_access),
+):
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        settings = (
+            supabase_admin.table("store_settings")
+            .select("card_density")
+            .eq("owner_id", access.owner_id)
+            .limit(1)
+            .execute()
+            .data
+        )
+    except Exception as error:
+        store_member_logger.exception("Failed to load store density for member")
+        raise HTTPException(status_code=503, detail="تعذر تحميل إعدادات المتجر") from error
+    return {
+        "is_owner": access.is_owner,
+        "permissions": sorted(access.permissions),
+        "card_density": (
+            settings[0].get("card_density", "normal")
+            if settings
+            else "normal"
+        ),
+    }
+
+
+@app.get("/api/team/members")
+def list_store_members(
+    response: Response,
+    access: StoreAccess = Depends(require_store_owner),
+):
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        result = (
+            supabase_admin.table("store_members")
+            .select("user_id, email, is_owner, is_active, must_change_password, permissions, created_at")
+            .eq("owner_id", access.owner_id)
+            .order("created_at")
+            .execute()
+        )
+        return {"data": result.data or []}
+    except Exception as error:
+        store_member_logger.exception("Failed to list store members")
+        raise HTTPException(status_code=503, detail="تعذر جلب مستخدمي المتجر") from error
+
+
+@app.post("/api/team/members")
+async def create_store_member(
+    payload: StoreMemberCreateSchema,
+    response: Response,
+    access: StoreAccess = Depends(require_store_owner),
+):
+    response.headers["Cache-Control"] = "no-store"
+    permissions = _validated_store_permissions(payload.permissions)
+    temporary_password = secrets.token_urlsafe(24)
+    try:
+        async with httpx.AsyncClient(timeout=15) as client:
+            auth_response = await client.post(
+                f"{SUPABASE_URL.rstrip('/')}/auth/v1/admin/users",
+                headers=_store_member_admin_headers(),
+                json={
+                    "email": str(payload.email).strip().lower(),
+                    "password": temporary_password,
+                    "email_confirm": True,
+                },
+            )
+    except httpx.RequestError as error:
+        raise HTTPException(status_code=503, detail="تعذر إنشاء حساب المستخدم") from error
+
+    if auth_response.status_code in (400, 422):
+        raise HTTPException(status_code=409, detail="يوجد حساب مسجل بهذا البريد الإلكتروني")
+    if auth_response.status_code not in (200, 201):
+        store_member_logger.error(
+            "Supabase member creation failed with %s",
+            auth_response.status_code,
+        )
+        raise HTTPException(status_code=503, detail="تعذر إنشاء حساب المستخدم")
+    try:
+        auth_data = auth_response.json()
+    except ValueError as error:
+        raise HTTPException(status_code=502, detail="استجابة إنشاء الحساب غير صالحة") from error
+    user_id = auth_data.get("id") if isinstance(auth_data, dict) else None
+    try:
+        user_id = str(UUID(str(user_id)))
+    except (ValueError, TypeError, AttributeError) as error:
+        raise HTTPException(status_code=502, detail="استجابة إنشاء الحساب غير صالحة") from error
+
+    try:
+        await _execute_db_query(
+            supabase_admin.table("store_members").insert({
+                "user_id": user_id,
+                "owner_id": access.owner_id,
+                "email": str(payload.email).strip().lower(),
+                "is_owner": False,
+                "is_active": True,
+                "must_change_password": True,
+                "permissions": permissions,
+            })
+        )
+    except Exception as error:
+        store_member_logger.exception("Failed to save store membership")
+        try:
+            await _delete_supabase_auth_user(user_id)
+        except Exception:
+            store_member_logger.exception("Failed to remove orphaned Supabase user")
+        raise HTTPException(status_code=503, detail="تعذر حفظ عضوية المستخدم") from error
+
+    return {
+        "data": {
+            "user_id": user_id,
+            "email": str(payload.email).strip().lower(),
+            "permissions": permissions,
+        },
+        "temporary_password": temporary_password,
+        "must_change_password": True,
+    }
+
+
+@app.put("/api/team/members/{member_id}/permissions")
+def update_store_member_permissions(
+    member_id: str,
+    payload: StoreMemberPermissionsSchema,
+    access: StoreAccess = Depends(require_store_owner),
+):
+    permissions = _validated_store_permissions(payload.permissions)
+    try:
+        normalized_id = str(UUID(member_id))
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail="معرّف المستخدم غير صالح") from error
+    try:
+        result = (
+            supabase_admin.table("store_members")
+            .update({
+                "permissions": permissions,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            })
+            .eq("owner_id", access.owner_id)
+            .eq("user_id", normalized_id)
+            .eq("is_owner", False)
+            .execute()
+        )
+        if not result.data:
+            raise HTTPException(status_code=404, detail="المستخدم غير موجود")
+        return {"data": result.data[0]}
+    except HTTPException:
+        raise
+    except Exception as error:
+        store_member_logger.exception("Failed to update store member permissions")
+        raise HTTPException(status_code=503, detail="تعذر تحديث الصلاحيات") from error
+
+
+@app.put("/api/team/members/{member_id}/active")
+def update_store_member_active(
+    member_id: str,
+    payload: StoreMemberActiveSchema,
+    access: StoreAccess = Depends(require_store_owner),
+):
+    try:
+        normalized_id = str(UUID(member_id))
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail="معرّف المستخدم غير صالح") from error
+    if normalized_id == access.user_id:
+        raise HTTPException(status_code=422, detail="لا يمكن تعطيل حساب المالك")
+    try:
+        result = (
+            supabase_admin.table("store_members")
+            .update({
+                "is_active": payload.is_active,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            })
+            .eq("owner_id", access.owner_id)
+            .eq("user_id", normalized_id)
+            .eq("is_owner", False)
+            .execute()
+        )
+        if not result.data:
+            raise HTTPException(status_code=404, detail="المستخدم غير موجود")
+        return {"data": result.data[0]}
+    except HTTPException:
+        raise
+    except Exception as error:
+        store_member_logger.exception("Failed to update store member status")
+        raise HTTPException(status_code=503, detail="تعذر تحديث حالة المستخدم") from error
+
+
+@app.post("/api/team/members/{member_id}/reset-password")
+async def reset_store_member_password(
+    member_id: str,
+    response: Response,
+    access: StoreAccess = Depends(require_store_owner),
+):
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        normalized_id = str(UUID(member_id))
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail="معرّف المستخدم غير صالح") from error
+    if normalized_id == access.user_id:
+        raise HTTPException(status_code=422, detail="استخدم إعدادات حسابك لتغيير كلمة المرور")
+
+    try:
+        membership = await run_in_threadpool(
+            lambda: (
+                supabase_admin.table("store_members")
+                .select("user_id, must_change_password")
+                .eq("owner_id", access.owner_id)
+                .eq("user_id", normalized_id)
+                .eq("is_owner", False)
+                .limit(1)
+                .execute()
+                .data
+            )
+        )
+    except Exception as error:
+        store_member_logger.exception("Failed to load member before password reset")
+        raise HTTPException(status_code=503, detail="تعذر التحقق من المستخدم") from error
+    if not membership:
+        raise HTTPException(status_code=404, detail="المستخدم غير موجود")
+
+    old_must_change = membership[0].get("must_change_password") is True
+    try:
+        updated = (
+            supabase_admin.table("store_members")
+            .update({
+                "must_change_password": True,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            })
+            .eq("owner_id", access.owner_id)
+            .eq("user_id", normalized_id)
+            .execute()
+        )
+        if not updated.data:
+            raise RuntimeError("Membership reset flag was not saved")
+    except Exception as error:
+        store_member_logger.exception("Failed to prepare member password reset")
+        raise HTTPException(status_code=503, detail="تعذر تجهيز إعادة تعيين كلمة المرور") from error
+
+    temporary_password = secrets.token_urlsafe(24)
+    try:
+        async with httpx.AsyncClient(timeout=15) as client:
+            auth_response = await client.put(
+                f"{SUPABASE_URL.rstrip('/')}/auth/v1/admin/users/{normalized_id}",
+                headers=_store_member_admin_headers(),
+                json={"password": temporary_password},
+            )
+    except httpx.RequestError as error:
+        auth_response = None
+        reset_error = error
+    else:
+        reset_error = None
+
+    if auth_response is None or auth_response.status_code != 200:
+        try:
+            supabase_admin.table("store_members").update({
+                "must_change_password": old_must_change,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }).eq("owner_id", access.owner_id).eq("user_id", normalized_id).execute()
+        except Exception:
+            store_member_logger.exception("Failed to restore member password reset state")
+        if reset_error:
+            raise HTTPException(status_code=503, detail="تعذر الاتصال لإعادة تعيين كلمة المرور") from reset_error
+        store_member_logger.error(
+            "Supabase member password reset failed with %s",
+            auth_response.status_code,
+        )
+        raise HTTPException(status_code=503, detail="تعذر إعادة تعيين كلمة المرور")
+
+    return {
+        "temporary_password": temporary_password,
+        "must_change_password": True,
+    }
+
+
 # 1. جلب إعدادات المتجر للتاجر الحالي
 @app.get("/api/settings")
-def get_store_settings(user_id: str = Depends(get_current_user_id)):
+def get_store_settings(
+    user_id: str = Depends(require_store_permission("settings.view")),
+):
     try:
         response = (
             supabase_admin.table("store_settings")
@@ -4055,7 +4560,7 @@ def get_store_settings(user_id: str = Depends(get_current_user_id)):
 @app.post("/api/settings")
 def save_store_settings(
     settings: StoreSettingsSchema,
-    user_id: str = Depends(get_current_user_id)
+    user_id: str = Depends(require_store_permission("settings.edit"))
 ):
     try:
         payload = {
@@ -4087,7 +4592,9 @@ def save_store_settings(
 
 
 @app.get("/api/settings/whatsapp")
-async def get_whatsapp_settings(user_id: str = Depends(get_current_user_id)):
+async def get_whatsapp_settings(
+    user_id: str = Depends(require_store_permission("settings.view")),
+):
     if not WHATSAPP_TOKEN or not PHONE_NUMBER_ID:
         return {
             "status": "success",
@@ -4136,7 +4643,9 @@ async def get_whatsapp_settings(user_id: str = Depends(get_current_user_id)):
 # =============================نموذج التقارير =============================
 
 @app.get("/api/storage/usage")
-async def get_project_storage_usage(user_id: str = Depends(get_current_user_id)):
+async def get_project_storage_usage(
+    user_id: str = Depends(require_store_permission("reports.view")),
+):
     try:
         result = await _execute_db_query(
             supabase_admin.rpc("project_storage_usage")
@@ -4176,7 +4685,9 @@ async def get_project_storage_usage(user_id: str = Depends(get_current_user_id))
 
 
 @app.get("/api/products/storage")
-async def get_product_storage(user_id: str = Depends(get_current_user_id)):
+async def get_product_storage(
+    user_id: str = Depends(require_store_permission("products.view")),
+):
     try:
         result = await _execute_db_query(
             supabase_admin.rpc("product_storage_metrics")
@@ -4196,7 +4707,7 @@ async def get_product_storage(user_id: str = Depends(get_current_user_id)):
 
 @app.get("/api/database/storage")
 async def get_database_storage(
-    user_id: str = Depends(get_current_user_id),
+    user_id: str = Depends(require_store_permission("reports.view")),
 ):
     if not SUPABASE_MANAGEMENT_API_TOKEN:
         raise HTTPException(
@@ -4284,7 +4795,7 @@ async def get_database_storage(
 def get_dashboard(
     start: datetime,
     end: datetime,
-    user_id: str = Depends(get_current_user_id),
+    user_id: str = Depends(require_store_permission("dashboard.view")),
 ):
     if start.tzinfo is None or end.tzinfo is None or start >= end:
         raise HTTPException(status_code=422, detail="فترة المبيعات غير صالحة")
@@ -4306,7 +4817,9 @@ def get_dashboard(
 
 
 @app.get("/api/reports/summary")
-def get_sales_reports(user_id: str = Depends(get_current_user_id)):
+def get_sales_reports(
+    user_id: str = Depends(require_store_permission("reports.view")),
+):
     try:
         summary = supabase_admin.rpc(
             "sales_report_summary",
@@ -4329,7 +4842,7 @@ def get_sales_reports(user_id: str = Depends(get_current_user_id)):
 @app.delete("/api/products/{product_id}")
 def delete_product(
     product_id: str,
-    user_id: str = Depends(get_current_user_id)
+    user_id: str = Depends(require_store_permission("products.archive"))
 ):
     try:
         result = supabase_admin.rpc("archive_product_for_cleanup", {
@@ -4369,7 +4882,7 @@ def delete_product(
 @app.get("/api/products/{product_id}/details")
 def get_product_full_details(
     product_id: str,
-    user_id: str = Depends(get_current_user_id)
+    user_id: str = Depends(require_store_permission("products.view"))
 ):
     try:
         prod_res = (
@@ -4396,7 +4909,7 @@ def get_product_full_details(
 async def update_product(
     product_id: str,
     request: Request,
-    user_id: str = Depends(get_current_user_id)
+    user_id: str = Depends(require_store_permission("products.edit"))
 ):
     write_token = None
     try:
@@ -4783,7 +5296,10 @@ def _validate_and_encode_scan_image(image_bytes: bytes):
     return image_mime_type, base64.b64encode(image_bytes).decode("ascii")
 
 
-@app.post("/api/scan-carton", dependencies=[Depends(get_current_user_id)])
+@app.post(
+    "/api/scan-carton",
+    dependencies=[Depends(require_store_permission("products.view"))],
+)
 async def scan_carton_with_ai(
     file: UploadFile = File(...),
 ):
