@@ -9,7 +9,7 @@ import re
 import unicodedata
 import math
 from urllib.parse import urlparse
-from uuid import uuid4
+from uuid import UUID, uuid4
 from bidi.algorithm import get_display
 from typing import Optional, List, Any
 from fastapi import (
@@ -686,16 +686,33 @@ async def _check_uploaded_qr_images(form: Any, color_count: int, qr_data: str) -
 @app.get("/api/products")
 def get_products(
     model_number: Optional[str] = None,
+    limit: Optional[int] = None,
+    offset: int = 0,
     user_id: str = Depends(get_current_user_id),
 ):
     try:
-        cleanup_pending = _retry_product_image_cleanup(user_id)
+        if offset < 0 or (limit is not None and not 1 <= limit <= 999):
+            raise HTTPException(
+                status_code=422,
+                detail="حدود صفحة المنتجات غير صالحة",
+            )
+        if limit is None and offset:
+            raise HTTPException(
+                status_code=422,
+                detail="يجب تحديد حجم الصفحة عند استخدام الإزاحة",
+            )
+
+        cleanup_pending = (
+            _retry_product_image_cleanup(user_id) if offset == 0 else False
+        )
         # جلب المنتجات التي لم يتم أرشفعتها فقط للتاجر الحالي
         query = (
             supabase_admin.table("products")
             .select("*")
             .eq("owner_id", user_id)
             .neq("status", "archived") # استبعاد المنتجات المؤرشفة منطقياً
+            .order("created_at", desc=True)
+            .order("id", desc=True)
         )
         search_term = (model_number or "").strip()[:100]
         if search_term:
@@ -705,14 +722,23 @@ def get_products(
                 .replace("_", "\\_")
             )
             query = query.ilike("model_number", f"%{escaped_search}%")
+        if limit is not None:
+            query = query.range(offset, offset + limit)
         response = query.execute()
+        products = response.data or []
+        has_more = limit is not None and len(products) > limit
+        if limit is not None:
+            products = products[:limit]
 
         return {
             "status": "success",
-            "data": response.data,
+            "data": products,
+            "has_more": has_more,
             "image_cleanup_pending": cleanup_pending,
         }
 
+    except HTTPException:
+        raise
     except Exception as e:
         print("❌ Error fetching products:", repr(e))
         raise HTTPException(
@@ -1029,25 +1055,46 @@ async def add_product_with_images(
 
 @app.get("/api/product-images")
 def get_product_images(
+    product_ids: Optional[str] = None,
     user_id: str = Depends(get_current_user_id)
 ):
     try:
+        requested_product_ids = None
+        if product_ids is not None:
+            raw_ids = [value.strip() for value in product_ids.split(",") if value.strip()]
+            if not raw_ids or len(raw_ids) > 100:
+                raise HTTPException(
+                    status_code=422,
+                    detail="قائمة المنتجات المطلوبة غير صالحة",
+                )
+            try:
+                requested_product_ids = list(
+                    dict.fromkeys(str(UUID(value)) for value in raw_ids)
+                )
+            except ValueError as error:
+                raise HTTPException(
+                    status_code=422,
+                    detail="معرّف منتج غير صالح",
+                ) from error
+
         # جلب منتجات التاجر الحالي فقط
-        products_response = (
+        products_query = (
             supabase_admin.table("products")
             .select("id")
             .eq("owner_id", user_id)
             .neq("status", "archived")
-            .execute()
         )
+        if requested_product_ids is not None:
+            products_query = products_query.in_("id", requested_product_ids)
+        products_response = products_query.execute()
 
-        product_ids = [
+        owned_product_ids = [
             product["id"]
             for product in (products_response.data or [])
         ]
 
         # إذا لم تكن لديه منتجات، نعيد قائمة صور فارغة
-        if not product_ids:
+        if not owned_product_ids:
             return {
                 "status": "success",
                 "data": []
@@ -1056,16 +1103,18 @@ def get_product_images(
         # جلب صور منتجات التاجر الحالي فقط
         response = (
             supabase_admin.table("product_images")
-            .select("*")
-            .in_("product_id", product_ids)
+            .select("id,product_id,image_url,image_type,color_id")
+            .in_("product_id", owned_product_ids)
             .execute()
         )
 
         return {
             "status": "success",
-            "data": response.data
+            "data": response.data or []
         }
 
+    except HTTPException:
+        raise
     except Exception as e:
         print("❌ Error fetching product images:", repr(e))
         raise HTTPException(
@@ -3381,8 +3430,11 @@ async def receive_whatsapp_message(request: Request):
 
         return {"status": "EVENT_RECEIVED"}
     except Exception as error:
-        print("❌ CRITICAL WEBHOOK ERROR:", repr(error))
-        return {"status": "error"}
+        print("WhatsApp webhook processing failed:", type(error).__name__)
+        raise HTTPException(
+            status_code=503,
+            detail="Webhook processing unavailable",
+        ) from error
 
 
 # ==================== دالة تحميل وقراءة الباركود مع القص الذكي للزاوية ====================
@@ -3747,7 +3799,7 @@ def update_order_status(
         raise HTTPException(status_code=500, detail=f"خطأ في تحديث حالة الطلب: {str(e)}")
 
 
-@app.put("/api/orders/basket/status")
+@app.put("/api/customer-baskets/status")
 def update_customer_basket_status(
     data: BasketStatusUpdate,
     user_id: str = Depends(get_current_user_id),
