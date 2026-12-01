@@ -11,7 +11,7 @@ import math
 from urllib.parse import urlparse
 from uuid import UUID, uuid4
 from bidi.algorithm import get_display
-from typing import Optional, List, Any
+from typing import Optional, List, Any, Literal
 from fastapi import (
     FastAPI,
     HTTPException,
@@ -3523,7 +3523,7 @@ async def download_and_decode_whatsapp_image(media_id: str) -> Optional[str]:
 
 # نماذج البيانات (Pydantic Models) للتحقق من المدخلات
 class OrderStatusUpdate(BaseModel):
-    new_status: str  # مثال: new, processing, shipping, completed, cancelled
+    new_status: str  # مثال: pending, processing, shipping, completed, cancelled
     cancellation_reason: Optional[str] = None
     notes: Optional[str] = None
 
@@ -3594,6 +3594,39 @@ def update_customer_basket_slot(
         raise HTTPException(status_code=500, detail="تعذر حفظ رقم خانة السلة")
 
 
+def _attach_order_item_images(items: List[dict]) -> None:
+    product_ids = list(
+        {
+            str(item["product_id"])
+            for item in items
+            if item.get("product_id") is not None
+        }
+    )
+    images_by_product = {}
+    if product_ids:
+        images_res = (
+            supabase_admin.table("product_images")
+            .select("product_id, image_url, image_type")
+            .in_("product_id", product_ids)
+            .execute()
+        )
+        for image in images_res.data or []:
+            product_id = str(image["product_id"])
+            if (
+                product_id not in images_by_product
+                or image.get("image_type") == "general"
+            ):
+                images_by_product[product_id] = image.get("image_url")
+
+    for item in items:
+        product_id = item.get("product_id")
+        item["image_url"] = (
+            images_by_product.get(str(product_id))
+            if product_id is not None
+            else None
+        )
+
+
 # 1. جلب قائمة الطلبات مع إمكانية التصفية والبحث
 @app.get("/api/orders")
 def get_orders(
@@ -3658,6 +3691,13 @@ def get_orders(
         rows = query_res.data or []
         has_more = len(rows) > limit
         orders = rows[:limit]
+        order_items = [
+            item
+            for order in orders
+            for item in (order.get("order_items") or [])
+            if isinstance(item, dict)
+        ]
+        _attach_order_item_images(order_items)
 
         return {
             "status": "success",
@@ -3700,33 +3740,7 @@ def get_order_details(
             .execute()
         )
         items = items_res.data or []
-        product_ids = list({
-            item["product_id"]
-            for item in items
-            if item.get("product_id") is not None
-        })
-        images_by_product = {}
-        if product_ids:
-            images_res = (
-                supabase_admin.table("product_images")
-                .select("product_id, image_url, image_type")
-                .in_("product_id", product_ids)
-                .execute()
-            )
-            for image in images_res.data or []:
-                product_id = str(image["product_id"])
-                if (
-                    product_id not in images_by_product
-                    or image.get("image_type") == "general"
-                ):
-                    images_by_product[product_id] = image.get("image_url")
-        for item in items:
-            product_id = item.get("product_id")
-            item["image_url"] = (
-                images_by_product.get(str(product_id))
-                if product_id is not None
-                else None
-            )
+        _attach_order_item_images(items)
 
         logs_res = (
             supabase_admin.table("order_logs")
@@ -3756,6 +3770,8 @@ def update_order_status(
     data: OrderStatusUpdate,
     user_id: str = Depends(get_current_user_id)
 ):
+    if data.new_status == "new":
+        raise HTTPException(status_code=422, detail="حالة الطلب جديد لم تعد متاحة")
     try:
         result = supabase_admin.rpc(
             "transition_order_status",
@@ -3812,7 +3828,7 @@ def update_customer_basket_status(
     if data.new_status != "received":
         raise HTTPException(
             status_code=422,
-            detail="يمكن نقل السلة المكتملة إلى حالة استلمها الزبون فقط",
+            detail="يمكن إكمال السلة وتأكيد استلام الزبون فقط",
         )
     if len(set(data.order_ids)) != len(data.order_ids):
         raise HTTPException(status_code=422, detail="تحتوي السلة على طلبات مكررة")
@@ -3835,7 +3851,7 @@ def update_customer_basket_status(
         if result.get("invalid_status"):
             raise HTTPException(
                 status_code=409,
-                detail="لا يمكن تغيير السلة إلا إذا كانت جميع طلباتها مكتملة",
+                detail="لا يمكن إكمال السلة إذا كانت ملغاة أو مستلمة مسبقاً",
             )
         return {
             "status": "success",
@@ -3846,6 +3862,16 @@ def update_customer_basket_status(
         raise
     except Exception as error:
         print("❌ Error updating customer basket status:", repr(error))
+        if "INSUFFICIENT_INVENTORY" in str(error):
+            raise HTTPException(
+                status_code=409,
+                detail="تعذر إكمال السلة لأن المخزون غير كافٍ لبعض المنتجات.",
+            ) from error
+        if "INVALID_ORDER_INVENTORY" in str(error):
+            raise HTTPException(
+                status_code=409,
+                detail="تعذر إكمال السلة بسبب بيانات مخزون غير صالحة.",
+            ) from error
         raise HTTPException(
             status_code=500,
             detail="تعذر تحديث حالة السلة",
@@ -3928,6 +3954,8 @@ def create_order(
     order_data: CreateOrderSchema,
     user_id: str = Depends(get_current_user_id)
 ):
+    if order_data.status == "new":
+        raise HTTPException(status_code=422, detail="حالة الطلب جديد لم تعد متاحة")
     try:
         # 1. إدخال الطلب الأساسي في جدول orders
         order_payload = {
@@ -3993,6 +4021,7 @@ class StoreSettingsSchema(BaseModel):
     phone: Optional[str] = ""
     currency: Optional[str] = "ر.ي (يمني)"
     low_stock_threshold: Optional[int] = 3
+    card_density: Optional[Literal["normal", "compact", "extra_compact"]] = None
 
 # 1. جلب إعدادات المتجر للتاجر الحالي
 @app.get("/api/settings")
@@ -4012,7 +4041,8 @@ def get_store_settings(user_id: str = Depends(get_current_user_id)):
                 "store_name": "متجري الجديد",
                 "phone": "",
                 "currency": "ر.ي (يمني)",
-                "low_stock_threshold": 3
+                "low_stock_threshold": 3,
+                "card_density": "normal",
             }
             return {"status": "success", "data": default_settings}
             
@@ -4036,6 +4066,8 @@ def save_store_settings(
             "low_stock_threshold": settings.low_stock_threshold,
             "updated_at": datetime.now(timezone.utc).isoformat()
         }
+        if settings.card_density is not None:
+            payload["card_density"] = settings.card_density
         
         # استخدام upsert المباشر لتحديث السجل أو إدخاله إذا لم يكن موجوداً
         res = (
