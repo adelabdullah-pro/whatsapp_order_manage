@@ -3102,7 +3102,7 @@ async def send_whatsapp_document(to_phone: str, document: bytes, filename: str, 
 def load_customer_invoice_pdf(invoice_id: str, owner_id: str):
     invoice_response = (
         supabase_admin.table("customer_invoices")
-        .select("*")
+        .select("id,customer_phone,customer_name,total,currency,created_at")
         .eq("id", invoice_id)
         .eq("owner_id", owner_id)
         .execute()
@@ -3113,7 +3113,10 @@ def load_customer_invoice_pdf(invoice_id: str, owner_id: str):
     invoice = invoice_response.data[0]
     orders_response = (
         supabase_admin.table("orders")
-        .select("*, order_items(*)")
+        .select(
+            "id,created_at,"
+            "order_items(product_name,color_name,size_label,quantity,unit_price,line_total)"
+        )
         .eq("owner_id", owner_id)
         .eq("invoice_id", invoice_id)
         .order("created_at")
