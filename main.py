@@ -684,17 +684,28 @@ async def _check_uploaded_qr_images(form: Any, color_count: int, qr_data: str) -
 
 # ==================== جلب المنتجات ====================
 @app.get("/api/products")
-def get_products(user_id: str = Depends(get_current_user_id)):
+def get_products(
+    model_number: Optional[str] = None,
+    user_id: str = Depends(get_current_user_id),
+):
     try:
         cleanup_pending = _retry_product_image_cleanup(user_id)
         # جلب المنتجات التي لم يتم أرشفعتها فقط للتاجر الحالي
-        response = (
+        query = (
             supabase_admin.table("products")
             .select("*")
             .eq("owner_id", user_id)
             .neq("status", "archived") # استبعاد المنتجات المؤرشفة منطقياً
-            .execute()
         )
+        search_term = (model_number or "").strip()[:100]
+        if search_term:
+            escaped_search = (
+                search_term.replace("\\", "\\\\")
+                .replace("%", "\\%")
+                .replace("_", "\\_")
+            )
+            query = query.ilike("model_number", f"%{escaped_search}%")
+        response = query.execute()
 
         return {
             "status": "success",
@@ -3462,6 +3473,11 @@ class OrderStatusUpdate(BaseModel):
     notes: Optional[str] = None
 
 
+class BasketStatusUpdate(BaseModel):
+    order_ids: List[str]
+    new_status: str = "received"
+
+
 class CustomerBasketSlotUpdate(BaseModel):
     basket_key: str
     slot_number: Optional[str] = None
@@ -3729,6 +3745,57 @@ def update_order_status(
                 detail="تعذر تحديث حالة الطلب لأن بيانات المنتج أو المخزون غير صالحة.",
             ) from e
         raise HTTPException(status_code=500, detail=f"خطأ في تحديث حالة الطلب: {str(e)}")
+
+
+@app.put("/api/orders/basket/status")
+def update_customer_basket_status(
+    data: BasketStatusUpdate,
+    user_id: str = Depends(get_current_user_id),
+):
+    if not data.order_ids or len(data.order_ids) > 100:
+        raise HTTPException(status_code=422, detail="يجب تحديد طلبات السلة")
+    if data.new_status != "received":
+        raise HTTPException(
+            status_code=422,
+            detail="يمكن نقل السلة المكتملة إلى حالة استلمها الزبون فقط",
+        )
+    if len(set(data.order_ids)) != len(data.order_ids):
+        raise HTTPException(status_code=422, detail="تحتوي السلة على طلبات مكررة")
+
+    try:
+        result = supabase_admin.rpc(
+            "transition_customer_basket_status",
+            {
+                "p_order_ids": data.order_ids,
+                "p_owner_id": user_id,
+                "p_new_status": data.new_status,
+            },
+        ).execute().data
+        if isinstance(result, list) and result:
+            result = result[0]
+        if not isinstance(result, dict):
+            raise RuntimeError("Invalid customer basket status response")
+        if result.get("not_found"):
+            raise HTTPException(status_code=404, detail="لم تعد طلبات السلة متاحة")
+        if result.get("invalid_status"):
+            raise HTTPException(
+                status_code=409,
+                detail="لا يمكن تغيير السلة إلا إذا كانت جميع طلباتها مكتملة",
+            )
+        return {
+            "status": "success",
+            "updated_count": result.get("updated_count", 0),
+            "new_status": data.new_status,
+        }
+    except HTTPException:
+        raise
+    except Exception as error:
+        print("❌ Error updating customer basket status:", repr(error))
+        raise HTTPException(
+            status_code=500,
+            detail="تعذر تحديث حالة السلة",
+        ) from error
+
 
 class OrderPaymentUpdate(BaseModel):
     paid: bool
