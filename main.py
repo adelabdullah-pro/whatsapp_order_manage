@@ -4208,7 +4208,9 @@ class StoreSettingsSchema(BaseModel):
     phone: Optional[str] = ""
     currency: Optional[str] = "ر.ي (يمني)"
     low_stock_threshold: Optional[int] = 3
-    card_density: Optional[Literal["normal", "compact", "extra_compact"]] = None
+    card_density: Optional[
+        Literal["normal", "compact", "extra_compact", "ultra_compact"]
+    ] = None
 
 
 class StoreMemberCreateSchema(BaseModel):
