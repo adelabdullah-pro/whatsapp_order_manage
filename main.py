@@ -1036,22 +1036,23 @@ def _product_variants(group: dict, default_stock: int = 0) -> list[dict]:
     normalized = []
     seen = set()
     for variant in variants:
-        weight_kg = _parse_optional_weight(variant.get("weight_kg"))
-        stored_weight = None
-        if weight_kg is not None:
-            try:
-                stored_weight = Decimal(str(weight_kg)).quantize(
-                    Decimal("0.001"), rounding=ROUND_HALF_UP
-                )
-            except InvalidOperation as error:
-                raise HTTPException(status_code=400, detail="قيمة وزن المقاس غير صالحة") from error
-            if stored_weight > Decimal("99999.999"):
+        label = str(variant.get("size_label") or "").strip() or "الافتراضي"
+        weight_min, weight_max = _parse_optional_weight_range(
+            variant.get("weight_kg_min"),
+            variant.get("weight_kg_max"),
+        )
+        stored_min = stored_max = None
+        if weight_min is not None and weight_max is not None:
+            stored_min = Decimal(str(weight_min)).quantize(
+                Decimal("0.001"), rounding=ROUND_HALF_UP
+            )
+            stored_max = Decimal(str(weight_max)).quantize(
+                Decimal("0.001"),
+                rounding=ROUND_HALF_UP,
+            )
+            if stored_max > Decimal("99999.999"):
                 raise HTTPException(status_code=400, detail="قيمة وزن المقاس غير صالحة")
-            label = f"وزن: {stored_weight:g} كغ"
-            identity = ("weight", str(stored_weight))
-        else:
-            label = str(variant.get("size_label") or "").strip() or "الافتراضي"
-            identity = ("size", label)
+        identity = ("variant", label, str(stored_min), str(stored_max))
         if identity in seen:
             raise HTTPException(status_code=400, detail="لا يمكن تكرار مقاس المنتج")
         try:
@@ -1067,7 +1068,8 @@ def _product_variants(group: dict, default_stock: int = 0) -> list[dict]:
         normalized.append({
             "size_label": label,
             "stock_qty": quantity,
-            "weight_kg": float(stored_weight) if stored_weight is not None else None,
+            "weight_kg_min": float(stored_min) if stored_min is not None else None,
+            "weight_kg_max": float(stored_max) if stored_max is not None else None,
         })
     return normalized
 
@@ -1535,7 +1537,7 @@ async def _legacy_receive_whatsapp_message(request: Request):
 
                     product = await _find_product_from_qr(
                         barcode_value,
-                        "*, product_colors(id, color_name, product_variants(id, size_label, stock_qty, weight_kg))",
+                        "*, product_colors(id, color_name, product_variants(id, size_label, stock_qty, weight_kg_min, weight_kg_max))",
                     )
 
                     if not product:
@@ -2011,17 +2013,20 @@ def find_requested_variant(caption: str, colors: list):
     color = colors[0]
     variants = color.get("product_variants", [])
     weighted_variants = [
-        variant for variant in variants if variant.get("weight_kg") is not None
+        variant for variant in variants
+        if variant.get("weight_kg_min") is not None
+        and variant.get("weight_kg_max") is not None
     ]
     if weighted_variants and len(weighted_variants) == len(variants):
         requested_weights = _order_numbers(caption)
         matched_variants = []
         for variant in weighted_variants:
             try:
-                variant_weight = float(variant["weight_kg"])
+                variant_min = float(variant["weight_kg_min"])
+                variant_max = float(variant["weight_kg_max"])
             except (TypeError, ValueError):
                 continue
-            if any(math.isclose(float(value), variant_weight, abs_tol=0.001)
+            if any(variant_min <= float(value) <= variant_max
                    for value in requested_weights):
                 matched_variants.append(variant)
         if len(matched_variants) == 1:
@@ -2170,7 +2175,7 @@ async def start_whatsapp_product_order(
 ) -> dict:
     product = await _find_product_from_qr(
         barcode,
-        "id, owner_id, model_number, name, retail_price, manual_stock_deduction, product_variants(id, size_label, stock_qty, weight_kg)",
+        "id, owner_id, model_number, name, retail_price, manual_stock_deduction, product_variants(id, size_label, stock_qty, weight_kg_min, weight_kg_max)",
     )
     if not product:
         return {"kind": "reply", "session_mode": "keep",
@@ -2643,7 +2648,7 @@ async def _whatsapp_product_reply(session: dict, analysis: dict) -> str:
     result = await _execute_db_query(
         supabase_admin.table("products")
         .select(
-            "name, retail_price, product_variants(size_label, stock_qty, weight_kg)"
+            "name, retail_price, product_variants(size_label, stock_qty, weight_kg_min, weight_kg_max)"
         )
         .eq("id", session["product_id"])
         .eq("owner_id", session["owner_id"])
@@ -4848,7 +4853,7 @@ def get_product_full_details(
     try:
         prod_res = (
             supabase_admin.table("products")
-            .select("*, product_colors(id), product_variants(id, size_label, stock_qty, weight_kg), product_images(id, image_url, image_type)")
+            .select("*, product_colors(id), product_variants(id, size_label, stock_qty, weight_kg_min, weight_kg_max), product_images(id, image_url, image_type)")
             .eq("id", product_id)
             .eq("owner_id", user_id)
             .single()
@@ -4991,7 +4996,7 @@ async def update_product(
 
         old_colors_res = await _execute_db_query(
             supabase_admin.table("products")
-            .select("product_colors(id), product_variants(id, size_label, weight_kg)")
+            .select("product_colors(id), product_variants(id, size_label, weight_kg_min, weight_kg_max)")
             .eq("id", product_id)
             .eq("owner_id", user_id)
         )
@@ -5093,7 +5098,8 @@ async def update_product(
                     supabase_admin.table("product_variants")
                     .update({
                         "stock_qty": variant["stock_qty"],
-                        "weight_kg": variant["weight_kg"],
+                        "weight_kg_min": variant["weight_kg_min"],
+                        "weight_kg_max": variant["weight_kg_max"],
                     })
                     .eq("id", variant_id)
                     .eq("product_id", product_id)
