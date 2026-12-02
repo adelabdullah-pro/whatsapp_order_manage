@@ -3680,7 +3680,7 @@ class OrderStatusUpdate(BaseModel):
 
 
 class BasketStatusUpdate(BaseModel):
-    order_ids: List[str]
+    basket_id: str
     new_status: str = "received"
 
 
@@ -3788,6 +3788,7 @@ def get_orders(
     offset: int = 0,
     customer_phone: Optional[str] = None,
     order_id: Optional[str] = None,
+    basket_id: Optional[str] = None,
 ):
     if limit < 1 or limit > 1000 or offset < 0:
         raise HTTPException(status_code=422, detail="Invalid pagination parameters")
@@ -3795,7 +3796,10 @@ def get_orders(
     try:
         response = (
             supabase_admin.table("orders")
-            .select("*, order_items(*)")
+            .select(
+                "*, order_items(*), "
+                "customer_baskets(id,basket_number,customer_name,customer_phone,status,created_at,closed_at)"
+            )
             .eq("owner_id", user_id)
         )
 
@@ -3803,6 +3807,8 @@ def get_orders(
             response = response.eq("customer_phone", customer_phone)
         if order_id is not None:
             response = response.eq("id", order_id)
+        if basket_id is not None:
+            response = response.eq("basket_id", basket_id)
 
         search_term = (search or "").strip()[:100]
         pending_filter = "status.eq.pending,status.is.null"
@@ -3974,23 +3980,20 @@ def update_customer_basket_status(
     data: BasketStatusUpdate,
     user_id: str = Depends(require_store_permission("orders.receive_basket")),
 ):
-    if not data.order_ids or len(data.order_ids) > 100:
-        raise HTTPException(status_code=422, detail="يجب تحديد طلبات السلة")
+    if not data.basket_id.strip():
+        raise HTTPException(status_code=422, detail="يجب تحديد السلة")
     if data.new_status != "received":
         raise HTTPException(
             status_code=422,
             detail="يمكن إكمال السلة وتأكيد استلام الزبون فقط",
         )
-    if len(set(data.order_ids)) != len(data.order_ids):
-        raise HTTPException(status_code=422, detail="تحتوي السلة على طلبات مكررة")
 
     try:
         result = supabase_admin.rpc(
-            "transition_customer_basket_status",
+            "transition_customer_basket_by_id",
             {
-                "p_order_ids": data.order_ids,
+                "p_basket_id": data.basket_id,
                 "p_owner_id": user_id,
-                "p_new_status": data.new_status,
             },
         ).execute().data
         if isinstance(result, list) and result:
