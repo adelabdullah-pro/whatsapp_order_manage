@@ -10,6 +10,7 @@ import secrets
 import unicodedata
 import math
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from urllib.parse import urlparse
 from uuid import UUID, uuid4
 from bidi.algorithm import get_display
@@ -974,12 +975,28 @@ def _parse_optional_weight_range(
             status_code=400,
             detail="يجب إدخال حدّي الوزن معاً أو تركهما فارغين",
         )
-    if minimum is not None and maximum is not None and minimum > maximum:
+    if minimum is not None and maximum is not None:
+        try:
+            stored_minimum = Decimal(str(minimum)).quantize(Decimal("0.001"), rounding=ROUND_HALF_UP)
+            stored_maximum = Decimal(str(maximum)).quantize(Decimal("0.001"), rounding=ROUND_HALF_UP)
+        except InvalidOperation as error:
+            raise HTTPException(status_code=400, detail="قيمة الوزن خارج النطاق المسموح") from error
+        if stored_minimum <= 0 or stored_maximum > Decimal("99999.999"):
+            raise HTTPException(status_code=400, detail="قيمة الوزن خارج النطاق المسموح")
+        if minimum >= maximum or stored_minimum >= stored_maximum:
+            raise HTTPException(
+                status_code=400,
+                detail="الوزن «إلى» يجب أن يكون أكبر من الوزن «من» بعد التقريب إلى ثلاث منازل عشرية",
+            )
+    return minimum, maximum
+
+
+def _reject_legacy_weight(value: Any) -> None:
+    if value is not None and str(value).strip():
         raise HTTPException(
             status_code=400,
-            detail="الحد الأدنى للوزن لا يمكن أن يكون أكبر من الحد الأعلى",
+            detail="حقل الوزن القديم غير مدعوم؛ أدخل حدّي الوزن معاً",
         )
-    return minimum, maximum
 
 
 def _is_duplicate_model_number_error(error: Exception) -> bool:
@@ -995,11 +1012,45 @@ def _is_duplicate_model_number_error(error: Exception) -> bool:
     )
 
 
-_UNSPECIFIED_PRODUCT_COLOR = "بدون لون"
+def _parse_product_inventory_groups(value: str) -> list[dict]:
+    try:
+        groups = json.loads(value)
+    except (TypeError, ValueError) as error:
+        raise HTTPException(status_code=400, detail="بيانات مقاسات المنتج غير صالحة") from error
+    if not isinstance(groups, list) or not all(isinstance(group, dict) for group in groups):
+        raise HTTPException(status_code=400, detail="بيانات مقاسات المنتج غير صالحة")
+    if len(groups) > 1:
+        raise HTTPException(
+            status_code=400,
+            detail="يجب استخدام مجموعة واحدة لمقاسات المنتج ومخزونه",
+        )
+    return groups
 
 
-def _product_color_name(value) -> str:
-    return str(value or "").strip() or _UNSPECIFIED_PRODUCT_COLOR
+def _product_variants(group: dict, default_stock: int = 0) -> list[dict]:
+    variants = group.get("variants", [])
+    if not isinstance(variants, list) or not all(isinstance(item, dict) for item in variants):
+        raise HTTPException(status_code=400, detail="بيانات مقاسات المنتج غير صالحة")
+    if not variants:
+        variants = [{"size_label": "الافتراضي", "stock_qty": default_stock}]
+    normalized = []
+    seen = set()
+    for variant in variants:
+        label = str(variant.get("size_label") or "").strip() or "الافتراضي"
+        if label in seen:
+            raise HTTPException(status_code=400, detail="لا يمكن تكرار مقاس المنتج")
+        try:
+            raw_quantity = variant.get("stock_qty", 0)
+            if isinstance(raw_quantity, bool) or not re.fullmatch(r"\d+", str(raw_quantity)):
+                raise ValueError("Invalid stock quantity")
+            quantity = int(raw_quantity)
+        except (TypeError, ValueError, OverflowError) as error:
+            raise HTTPException(status_code=400, detail="كمية المخزون غير صالحة") from error
+        if quantity > 2147483647:
+            raise HTTPException(status_code=400, detail="كمية المخزون غير صالحة")
+        seen.add(label)
+        normalized.append({"size_label": label, "stock_qty": quantity})
+    return normalized
 
 
 @app.post("/api/products/with-images")
@@ -1046,9 +1097,9 @@ async def add_product_with_images(
                 form.get("weight_kg_max"),
             )
         else:
-            weight_kg = _parse_optional_weight(form.get("weight_kg"))
-            weight_kg_min = weight_kg
-            weight_kg_max = weight_kg
+            _reject_legacy_weight(form.get("weight_kg"))
+            weight_kg_min = None
+            weight_kg_max = None
 
         product_status = form.get("status", "draft")
         description = form.get("description")
@@ -1058,7 +1109,11 @@ async def add_product_with_images(
             default=False,
         )
 
-        colors_data = json.loads(colors_json)
+        colors_data = _parse_product_inventory_groups(colors_json)
+        product_variants = (
+            _product_variants(colors_data[0], colors_data[0].get("stock_qty", 0))
+            if colors_data else []
+        )
         qr_code_value = _product_qr_value(merchant_name, model_number)
         await _check_uploaded_qr_images(form, len(colors_data), qr_code_value)
 
@@ -1133,19 +1188,9 @@ async def add_product_with_images(
                     })
                 )
 
-        for index, color_item in enumerate(colors_data):
-            color_name = _product_color_name(color_item.get("color_name"))
-
-            # تجهيز بيانات اللون بشكل آمن لتجنب إرسال قيم null تسبب انهيار القاعدة
-            color_insert_data = {
-                "product_id": product_id,
-                "color_name": color_name,
-            }
-            if color_item.get("color_code"):
-                color_insert_data["color_code"] = color_item.get("color_code")
-
+        for index in range(len(colors_data)):
             color_res = await _execute_db_query(
-                supabase_admin.table("product_colors").insert(color_insert_data)
+                supabase_admin.table("product_colors").insert({"product_id": product_id})
             )
             if not color_res.data:
                 raise HTTPException(status_code=500, detail="تعذر حفظ مقاسات المنتج ومخزونه")
@@ -1153,22 +1198,15 @@ async def add_product_with_images(
             if color_res.data:
                 color_id = color_res.data[0]["id"]
 
-                variants = color_item.get("variants", [])
-                if not variants:
-                    variants = [{
-                        "size_label": "الافتراضي",
-                        "stock_qty": color_item.get("stock_qty", 0),
-                    }]
-
-                for variant in variants:
-                    size_label = str(variant.get("size_label") or "").strip() or "الافتراضي"
-                    await _execute_db_query(
+                for variant in product_variants:
+                    variant_res = await _execute_db_query(
                         supabase_admin.table("product_variants").insert({
-                            "color_id": color_id,
-                            "size_label": size_label,
-                            "stock_qty": variant.get("stock_qty", 0)
+                            "product_id": product_id,
+                            **variant,
                         })
                     )
+                    if not variant_res.data:
+                        raise HTTPException(status_code=500, detail="تعذر حفظ مقاس المنتج ومخزونه")
 
                 color_images = form.getlist(f"color_images_{index}")
 
@@ -1205,15 +1243,14 @@ async def add_product_with_images(
                         await _execute_db_query(
                             supabase_admin.table("product_images").insert({
                                 "product_id": product_id,
-                                "color_id": color_id,
                                 "image_url": public_url,
-                                "image_type": "color"
+                                "image_type": "general"
                             })
                         )
 
         return {
             "status": "success",
-            "message": "تم حفظ المنتج والألوان والمقاسات والصور ودمج الباركود بنجاح",
+            "message": "تم حفظ المنتج والمقاسات والصور ودمج الباركود بنجاح",
             "product_id": product_id,
             "data": prod_res.data[0]
         }
@@ -1290,7 +1327,7 @@ def get_product_images(
         # جلب صور منتجات التاجر الحالي فقط
         response = (
             supabase_admin.table("product_images")
-            .select("id,product_id,image_url,image_type,color_id")
+            .select("id,product_id,image_url,image_type")
             .in_("product_id", owned_product_ids)
             .execute()
         )
@@ -1823,7 +1860,6 @@ async def _legacy_receive_whatsapp_message(request: Request):
                                 "product_id": product_id,
                                 "product_name": session.get("product_name"),
                                 "model_number": session.get("model_number"),
-                                "color_name": session.get("selected_color"),
                                 "size_label": selected_size,
                                 "unit_price": unit_price,
                                 "quantity": quantity,
@@ -1950,14 +1986,10 @@ def color_terms_match(caption: str, color_name: str) -> bool:
 
 def find_requested_variant(caption: str, colors: list):
     normalized_caption = f" {normalize_order_text(caption)} "
-    matched_colors = colors if len(colors) == 1 else [
-        color for color in colors
-        if color_terms_match(caption, color.get("color_name") or "")
-    ]
-    if len(matched_colors) != 1:
-        return None, None, "color"
+    if len(colors) != 1:
+        return None, None, "inventory"
 
-    color = matched_colors[0]
+    color = colors[0]
     variants = color.get("product_variants", [])
     sized_variants = [
         variant for variant in color.get("product_variants", [])
@@ -2009,6 +2041,7 @@ def _mentions_multiple_product_sizes(text: str, colors: list) -> bool:
 
 def advance_whatsapp_order_details(session: dict, text: str) -> dict:
     session = dict(session)
+    session.pop("color_name", None)
     if _mentions_multiple_product_sizes(text, session.get("product_colors", [])):
         return {
             "kind": "reply", "session_mode": "set", "session": session,
@@ -2029,25 +2062,13 @@ def advance_whatsapp_order_details(session: dict, text: str) -> dict:
             "kind": "reply", "session_mode": "set", "session": session,
             "text": "بيانات مخزون المنتج غير مسجلة. يرجى التواصل مع التاجر.",
         }
-    if not session.get("color_name"):
-        matching = colors if len(colors) == 1 else [
-            color for color in colors
-            if color_terms_match(text, color.get("color_name") or "")
-        ]
-        if len(matching) != 1:
-            session["pending_details"] = text
-            session["step"] = "details"
-            return {"kind": "reply", "session_mode": "set", "session": session,
-                    "text": "أرسل لون المنتج لإكمال الحجز، وأضف المقاس والوزن إن أمكن."}
-        session["color_name"] = _product_color_name(matching[0].get("color_name"))
-
     numbers = _order_numbers(text)
     had_variant = bool(session.get("variant_id"))
     if not had_variant:
-        color = next((item for item in colors
-                      if _product_color_name(item.get("color_name")) == session["color_name"]), None)
-        if color is None:
-            raise RuntimeError("WhatsApp order color is missing")
+        if len(colors) != 1:
+            return {"kind": "reply", "session_mode": "clear",
+                    "text": "بيانات مخزون المنتج غير واضحة. يرجى التواصل مع التاجر."}
+        color = colors[0]
         # Only the first number can identify the size; later numbers are weight.
         found_number = False
 
@@ -2060,21 +2081,21 @@ def advance_whatsapp_order_details(session: dict, text: str) -> dict:
 
         size_text = _ORDER_NUMBER.sub(first_number_only, text)
         _, variant, missing = find_requested_variant(
-            f"{session['color_name']} {size_text}", [color]
+            size_text, [color]
         )
         if (variant and numbers and numbers[0].startswith("-")
                 and normalize_order_text(str(variant.get("size_label", ""))).isdigit()):
             variant, missing = None, "size"
         if missing == "inventory":
             return {"kind": "reply", "session_mode": "clear",
-                    "text": f"لا يوجد مخزون مسجل للون {session['color_name']} حالياً. يرجى التواصل مع التاجر."}
+                    "text": "لا يوجد مخزون مسجل لهذا المنتج حالياً. يرجى التواصل مع التاجر."}
         if missing:
             session["step"] = "details"
             return {"kind": "reply", "session_mode": "set", "session": session,
-                    "text": f"تعرفت على اللون {session['color_name']}. أرسل المقاس المطلوب لإكمال الحجز."}
+                    "text": "أرسل المقاس المطلوب لإكمال الحجز."}
         if (variant.get("stock_qty") or 0) < 1:
             return {"kind": "reply", "session_mode": "clear",
-                    "text": "عذراً، اللون والمقاس المطلوبان غير متوفرين حالياً. أرسل صورة منتج آخر."}
+                    "text": "عذراً، المقاس المطلوب غير متوفر حالياً. أرسل صورة منتج آخر."}
         session["variant_id"] = variant["id"]
         session["size_label"] = variant["size_label"]
 
@@ -2112,7 +2133,7 @@ async def start_whatsapp_product_order(
 ) -> dict:
     product = await _find_product_from_qr(
         barcode,
-        "id, owner_id, model_number, name, retail_price, manual_stock_deduction, product_colors(id, color_name, product_variants(id, size_label, stock_qty))",
+        "id, owner_id, model_number, name, retail_price, manual_stock_deduction, product_variants(id, size_label, stock_qty)",
     )
     if not product:
         return {"kind": "reply", "session_mode": "keep",
@@ -2127,7 +2148,7 @@ async def start_whatsapp_product_order(
         "product_name": product["name"], "model_number": product["model_number"],
         "retail_price": product["retail_price"],
         "manual_stock_deduction": product.get("manual_stock_deduction", False),
-        "product_colors": product.get("product_colors", []),
+        "product_colors": [{"product_variants": product["product_variants"]}],
         "customer_name": customers.data[0].get("customer_name") if customers.data else None,
         "step": "details",
     }
@@ -2238,7 +2259,6 @@ async def analyze_whatsapp_message(text: str, session: dict) -> dict:
         "current_order_step": session.get("step"),
         "awaiting_detail": session.get("awaiting_detail"),
         "known_order_details": {
-            "color": session.get("color_name"),
             "size": session.get("size_label") or session.get("requested_size"),
             "quantity": session.get("quantity"),
             "size_items": session.get("requested_items", []),
@@ -2247,15 +2267,10 @@ async def analyze_whatsapp_message(text: str, session: dict) -> dict:
         "product": {
             "name": session.get("product_name"),
             "model_number": session.get("model_number"),
-            "colors_and_sizes": [
-                {
-                    "color": color.get("color_name"),
-                    "sizes": [
-                        variant.get("size_label")
-                        for variant in color.get("product_variants", [])
-                    ],
-                }
-                for color in session.get("product_colors", [])
+            "sizes": [
+                variant.get("size_label")
+                for group in session.get("product_colors", [])
+                for variant in group.get("product_variants", [])
             ],
         } if session.get("product_id") else None,
         "waiting_products": [
@@ -2289,8 +2304,7 @@ async def analyze_whatsapp_message(text: str, session: dict) -> dict:
                     "على أن العدد إجمالي للمقاسات ولم يحدد التوزيع، اطلب توضيحاً. "
                     "عند تعديل قائمة المقاسات أخرج القائمة الكاملة المطلوبة؛ إذا لم "
                     "يتضح هل يريد إضافة مقاس أو استبداله فاطلب توضيحاً. "
-                    "إذا طلب ألواناً مختلفة لمقاسات مختلفة، فلا تفترض أن لوناً واحداً "
-                    "ينطبق عليها، وحدد needs_clarification وunclear_message. "
+                    "لا توجد بيانات ألوان للمنتجات، ولا تعتبر اللون شرطاً لإكمال الطلب. "
                     "حدد product_target: current للمنتج الجاري، بما في ذلك الإجابة "
                     "عن سؤاله الأخير؛ pending إذا أشار إلى منتج في waiting_products؛ "
                     "unclear إذا لم يتحدد المقصود؛ وnone لما لا يتعلق بمنتج. "
@@ -2298,14 +2312,14 @@ async def analyze_whatsapp_message(text: str, session: dict) -> dict:
                     "اترك size_items فارغة إذا لم يذكر أو يعدل المقاسات في الرسالة. "
                     "إذا لم يكن المقصود واضحاً "
                     "فحدد needs_clarification واقترح سؤالاً قصيراً مناسباً. "
-                    "طلب الحجز لمنتج محدد واضح النية حتى لو لم يذكر اللون أو المقاس؛ "
+                    "طلب الحجز لمنتج محدد واضح النية حتى لو لم يذكر المقاس؛ "
                     "صنفه purchase واترك التفاصيل المفقودة null. إذا سأل العميل عن معنى "
                     "السؤال السابق، مثل ماذا تقصد، فاستخدم clarification_request. "
                     "حدد ambiguity_reason بقيمة missing_order_details فقط عندما تكون "
                     "نية الحجز مؤكدة والغموض يقتصر على تفاصيل ناقصة، وunclear_message "
                     "عندما تكون النية أو الإشارة أو أي تفصيل مستخرج غير مؤكد، وإلا none. "
                     "فسر الردود القصيرة بناء على awaiting_detail والسؤال السابق، ولا "
-                    "تعتبر رقماً جواباً عن اللون أو تخمن إن كان وزناً أم كمية. "
+                    "تخمن إن كان الرقم وزناً أم كمية. "
                     "لا تعتبر تأكيداً مثل نعم موافقة على إنشاء طلب ما لم تكن بيانات الطلب "
                     "مكتملة وفق السياق. استخدم customer_details عندما يجيب العميل عن "
                     "اسمه أو وزنه لإكمال الحجز. اختر reply_style لأسلوب الرد، ولا تختلق بيانات."
@@ -2395,25 +2409,10 @@ async def analyze_whatsapp_message(text: str, session: dict) -> dict:
 
 def _whatsapp_detail_question(session: dict, field: str, explanation: bool = False) -> dict:
     session = dict(session)
-    previous_field = session.get("awaiting_detail")
     session["awaiting_detail"] = field
     if field == "color":
-        colors = [
-            _product_color_name(color.get("color_name"))
-            for color in session.get("product_colors", [])
-        ]
-        options = f" الألوان المسجلة: {'، '.join(colors)}." if colors else ""
-        if explanation:
-            text = f"أقصد لون المنتج الذي تريد حجزه.{options} اكتب اللون المطلوب."
-        elif session.get("requested_size"):
-            text = (
-                f"وصلني المقاس {session['requested_size']}. "
-                f"ما اللون الذي تريده؟{options}"
-            )
-        elif previous_field == "color":
-            text = f"ما لون المنتج الذي تفضله؟{options}"
-        else:
-            text = f"لحجز المنتج، ما اللون الذي تريده؟{options}"
+        session.pop("awaiting_detail", None)
+        text = "لا تتوفر معلومات الألوان للمنتج. يرجى التواصل مع التاجر."
     elif field == "size":
         text = (
             "أقصد مقاس المنتج الذي تريد حجزه. ما المقاس الذي تريده؟"
@@ -2442,6 +2441,7 @@ def advance_whatsapp_structured_order(
     session: dict, extracted: dict, *, allow_order: bool = True,
 ) -> dict:
     session = dict(session)
+    session.pop("color_name", None)
     colors = session.get("product_colors", [])
     if not colors and not session.get("variant_id"):
         return {
@@ -2449,11 +2449,16 @@ def advance_whatsapp_structured_order(
             "text": "بيانات مخزون المنتج غير مسجلة. يرجى التواصل مع التاجر.",
         }
     if not session.get("product_colors") and (
-        extracted.get("color") or extracted.get("size") or extracted.get("size_items")
+        extracted.get("size") or extracted.get("size_items")
     ):
         return {
             "kind": "reply", "session_mode": "set", "session": session,
-            "text": "لتحديث اللون أو المقاس، أرسل صورة المنتج مرة أخرى.",
+            "text": "لتحديث المقاس، أرسل صورة المنتج مرة أخرى.",
+        }
+    if len(colors) > 1:
+        return {
+            "kind": "reply", "session_mode": "set", "session": session,
+            "text": "بيانات مخزون المنتج غير واضحة. يرجى التواصل مع التاجر.",
         }
     size_items = extracted.get("size_items") or []
     if size_items:
@@ -2503,36 +2508,11 @@ def advance_whatsapp_structured_order(
         session["requested_size"] = extracted["size"].strip()
         session.pop("variant_id", None)
         session.pop("size_label", None)
-    if extracted.get("color"):
-        matches = [
-            color for color in colors
-            if color_terms_match(extracted["color"], _product_color_name(color.get("color_name")))
-        ]
-        if len(matches) != 1:
-            if len(colors) <= 1:
-                return {
-                    "kind": "reply", "session_mode": "set", "session": session,
-                    "text": "اللون المذكور غير مسجل لهذا المنتج. يرجى مراجعة التاجر.",
-                }
-            return _whatsapp_detail_question(session, "color", explanation=True)
-        color_name = _product_color_name(matches[0].get("color_name"))
-        if session.get("color_name") != color_name:
-            session.pop("variant_id", None)
-            session.pop("size_label", None)
-        session["color_name"] = color_name
-
-    if not session.get("color_name"):
-        if len(colors) != 1:
-            return _whatsapp_detail_question(session, "color")
-        session["color_name"] = _product_color_name(colors[0].get("color_name"))
     if session.get("requested_items"):
-        color = next(
-            (item for item in colors
-             if _product_color_name(item.get("color_name")) == session["color_name"]),
-            None,
-        )
-        if color is None:
-            raise RuntimeError("WhatsApp order color is missing")
+        if not colors:
+            return {"kind": "reply", "session_mode": "set", "session": session,
+                    "text": "لتحديث المقاسات، أرسل صورة المنتج مرة أخرى."}
+        color = colors[0]
         order_items = []
         for requested in session["requested_items"]:
             matches = [
@@ -2564,13 +2544,7 @@ def advance_whatsapp_structured_order(
             order_items.append({"variant_id": variant["id"], "quantity": requested["quantity"]})
         session["items"] = order_items
     elif not session.get("variant_id"):
-        color = next(
-            (item for item in colors
-             if _product_color_name(item.get("color_name")) == session["color_name"]),
-            None,
-        )
-        if color is None:
-            raise RuntimeError("WhatsApp order color is missing")
+        color = colors[0]
         requested_size = session.get("requested_size")
         variants = color.get("product_variants", [])
         if requested_size:
@@ -2632,8 +2606,7 @@ async def _whatsapp_product_reply(session: dict, analysis: dict) -> str:
     result = await _execute_db_query(
         supabase_admin.table("products")
         .select(
-            "name, retail_price, product_colors(color_name, "
-            "product_variants(size_label, stock_qty))"
+            "name, retail_price, product_variants(size_label, stock_qty)"
         )
         .eq("id", session["product_id"])
         .eq("owner_id", session["owner_id"])
@@ -2653,26 +2626,7 @@ async def _whatsapp_product_reply(session: dict, analysis: dict) -> str:
         )
 
     extracted = analysis["extracted"]
-    colors = product.get("product_colors", [])
-    requested_color = extracted.get("color") or session.get("color_name")
-    matched_colors = [
-        color for color in colors
-        if requested_color and color_terms_match(
-            requested_color, _product_color_name(color.get("color_name"))
-        )
-    ]
-    if not requested_color and len(colors) == 1:
-        matched_colors = colors
-    if len(matched_colors) != 1:
-        if len(colors) == 1 and requested_color:
-            return "اللون المذكور غير مسجل لهذا المنتج."
-        options = "، ".join(_product_color_name(color.get("color_name")) for color in colors)
-        return (
-            f"أي لون تقصد؟ الألوان المسجلة: {options}."
-            if options else "لا توجد ألوان مسجلة لهذا المنتج حالياً."
-        )
-
-    variants = matched_colors[0].get("product_variants", [])
+    variants = product["product_variants"]
     requested_size = extracted.get("size") or session.get("size_label")
     if requested_size:
         normalized_size = normalize_order_text(requested_size)
@@ -2688,20 +2642,18 @@ async def _whatsapp_product_reply(session: dict, analysis: dict) -> str:
         )
     stock = variants[0].get("stock_qty")
     size_label = variants[0].get("size_label", "")
-    color_name = _product_color_name(matched_colors[0].get("color_name"))
-    color_detail = "" if color_name == _UNSPECIFIED_PRODUCT_COLOR else f" من اللون {color_name}"
     if type(stock) is not int or stock < 0:
-        return "بيانات المخزون لهذا اللون والمقاس غير متاحة. يرجى التواصل مع التاجر."
+        return "بيانات المخزون لهذا المقاس غير متاحة. يرجى التواصل مع التاجر."
     if stock < 1:
-        return f"المقاس {size_label}{color_detail} غير متوفر حالياً."
+        return f"المقاس {size_label} غير متوفر حالياً."
     quantity = extracted.get("quantity")
     if quantity is not None and stock < quantity:
         return (
-            f"المتوفر حالياً من المقاس {size_label}{color_detail} "
+            f"المتوفر حالياً من المقاس {size_label} "
             f"هو {stock}، ولا يكفي للكمية المطلوبة {quantity}."
         )
     return (
-        f"المقاس {size_label}{color_detail} متوفر "
+        f"المقاس {size_label} متوفر "
         f"حالياً بكمية مسجلة قدرها {stock}."
     )
 
@@ -2789,7 +2741,7 @@ async def process_whatsapp_text(sender: str, session: dict, text: str) -> dict:
             return advance_whatsapp_order_details(session, text)
         return {
             "kind": "reply", "session_mode": "keep",
-            "text": "لبدء الطلب، أرسل صورة المنتج مع اللون والمقاس والوزن، مثل: أسود 25 44.",
+            "text": "لبدء الطلب، أرسل صورة المنتج مع المقاس والوزن، مثل: 25 44.",
         }
 
     intent = analysis["intent"]
@@ -2844,17 +2796,10 @@ async def process_whatsapp_text(sender: str, session: dict, text: str) -> dict:
                 "kind": "reply", "session_mode": "keep",
                 "text": "أي جزء من الرد السابق تريد توضيحه؟",
             }
-    elif (
-        has_product and asked_detail == "color"
-        and re.fullmatch(r"\d+(?:[.,٫]\d+)?", text.strip())
-        and not any(
-            color_terms_match(text, _product_color_name(color.get("color_name")))
-            for color in session.get("product_colors", [])
-        )
-    ):
+    elif intent == "color":
         action = {
             "kind": "reply", "session_mode": "keep",
-            "text": "هل تقصد بهذا الرقم المقاس أم عدد القطع أم الوزن؟ وما لون المنتج المطلوب؟",
+            "text": "لا تتوفر معلومات الألوان للمنتج. يرجى التواصل مع التاجر.",
         }
     elif (
         has_product and len(extracted.get("size_items") or []) > 1
@@ -2865,18 +2810,6 @@ async def process_whatsapp_text(sender: str, session: dict, text: str) -> dict:
         action = {
             "kind": "reply", "session_mode": "keep",
             "text": "كم قطعة تريد لكل مقاس من الكمية الإجمالية؟",
-        }
-    elif (
-        has_product and intent in {"purchase", "size", "order_change"}
-        and len(extracted.get("size_items") or []) > 1
-        and sum(
-            color_terms_match(text, _product_color_name(color.get("color_name")))
-            for color in session.get("product_colors", [])
-        ) > 1
-    ):
-        action = {
-            "kind": "reply", "session_mode": "keep",
-            "text": "لحجز المقاسات بألوان مختلفة، يرجى التواصل مع التاجر.",
         }
     elif (
         has_product and intent in {"purchase", "size", "order_change"}
@@ -2980,29 +2913,20 @@ async def process_whatsapp_text(sender: str, session: dict, text: str) -> dict:
         }
     elif intent == "order_change":
         changed_fields = [
-            field for field in ("color", "size", "size_items", "quantity", "weight_kg")
+            field for field in ("size", "size_items", "quantity", "weight_kg")
             if extracted.get(field) is not None
             and (field != "size_items" or extracted[field])
         ]
         if session.get("step") == "name" and extracted.get("customer_name"):
             changed_fields.append("customer_name")
         if not changed_fields:
-            details = (
-                "اللون أم المقاس أم الوزن أم الكمية؟"
-                if len(session.get("product_colors", [])) > 1
-                else "المقاس أم الوزن أم الكمية؟"
-            )
             action = {
                 "kind": "reply", "session_mode": "set", "session": session,
-                "text": "ما التفاصيل التي ترغب بتعديلها: " + details,
+                "text": "ما التفاصيل التي ترغب بتعديلها: المقاس أم الوزن أم الكمية؟",
             }
         else:
             editable_session = dict(session)
-            if "color" in changed_fields:
-                editable_session.pop("color_name", None)
-                editable_session.pop("variant_id", None)
-                editable_session.pop("size_label", None)
-            elif "size" in changed_fields:
+            if "size" in changed_fields:
                 editable_session.pop("variant_id", None)
                 editable_session.pop("size_label", None)
             if "weight_kg" in changed_fields:
@@ -3165,7 +3089,7 @@ def build_customer_invoice_pdf(invoice: dict, orders: list) -> bytes:
         pdf_canvas.line(42, y, right, y)
         y -= 18
         for x, label in zip(
-            column_rights, ("المنتج واللون والمقاس", "الكمية", "سعر الوحدة", "الإجمالي")
+            column_rights, ("المنتج والمقاس", "الكمية", "سعر الوحدة", "الإجمالي")
         ):
             _draw_invoice_text(pdf_canvas, x - 5, y, label, 9)
         y -= 10
@@ -3194,8 +3118,6 @@ def build_customer_invoice_pdf(invoice: dict, orders: list) -> bytes:
 
         for item in order_items:
             product_details = [item.get("product_name") or "منتج"]
-            if item.get("color_name"):
-                product_details.append(f"اللون {item['color_name']}")
             if item.get("size_label"):
                 product_details.append(f"المقاس {item['size_label']}")
             quantity = item.get("quantity") or 0
@@ -3302,7 +3224,7 @@ def load_customer_invoice_pdf(invoice_id: str, owner_id: str):
         supabase_admin.table("orders")
         .select(
             "id,created_at,"
-            "order_items(product_name,color_name,size_label,quantity,unit_price,line_total)"
+            "order_items(product_name,size_label,quantity,unit_price,line_total)"
         )
         .eq("owner_id", owner_id)
         .eq("invoice_id", invoice_id)
@@ -4116,9 +4038,9 @@ def update_order_payment(
 # ==================== نموذج بيانات إنشاء طلب جديد (البيع الفوري والطلبات) ====================
 class OrderItemSchema(BaseModel):
     product_id: str
+    variant_id: str
     product_name: str
     model_number: Optional[str] = None
-    color_name: Optional[str] = None
     size_label: Optional[str] = None
     unit_price: float
     quantity: int
@@ -4149,7 +4071,7 @@ def create_order(
             "owner_id": user_id,
             "customer_name": order_data.customer_name,
             "customer_phone": order_data.customer_phone,
-            "source": "pos", # أو direct
+            "source": "manual",
             "status": order_data.status,
             "payment_status": "paid" if order_data.status == "completed" else "unpaid",
             "paid_at": datetime.now(timezone.utc).isoformat() if order_data.status == "completed" else None,
@@ -4167,9 +4089,9 @@ def create_order(
             line_total = item.unit_price * item.quantity
             items_payload.append({
                 "product_id": item.product_id,
+                "variant_id": item.variant_id,
                 "product_name": item.product_name,
                 "model_number": item.model_number,
-                "color_name": item.color_name,
                 "size_label": item.size_label,
                 "unit_price": item.unit_price,
                 "quantity": item.quantity,
@@ -4889,7 +4811,7 @@ def get_product_full_details(
     try:
         prod_res = (
             supabase_admin.table("products")
-            .select("*, product_colors(id, color_name, color_code, product_variants(id, size_label, stock_qty)), product_images(id, image_url, image_type, color_id)")
+            .select("*, product_colors(id), product_variants(id, size_label, stock_qty), product_images(id, image_url, image_type)")
             .eq("id", product_id)
             .eq("owner_id", user_id)
             .single()
@@ -4898,7 +4820,15 @@ def get_product_full_details(
         if not prod_res.data:
             raise HTTPException(status_code=404, detail="المنتج غير موجود")
 
-        return {"status": "success", "data": prod_res.data}
+        product = prod_res.data
+        groups = product["product_colors"]
+        if len(groups) > 1:
+            raise RuntimeError("Product has multiple inventory groups")
+        if not groups and product["product_variants"]:
+            groups.append({})
+        if groups:
+            groups[0]["product_variants"] = product["product_variants"]
+        return {"status": "success", "data": product}
     except HTTPException:
         raise
     except Exception as e:
@@ -4976,9 +4906,9 @@ async def update_product(
                 form.get("weight_kg_max"),
             )
         elif weight_kg_form_value is not None:
-            weight_kg = _parse_optional_weight(weight_kg_form_value)
-            weight_kg_min = weight_kg
-            weight_kg_max = weight_kg
+            _reject_legacy_weight(weight_kg_form_value)
+            weight_kg_min = None
+            weight_kg_max = None
         else:
             weight_kg_min = current_product.get("weight_kg_min")
             weight_kg_max = current_product.get("weight_kg_max")
@@ -4999,40 +4929,45 @@ async def update_product(
             if conflict_res.data and len(conflict_res.data) > 0:
                 raise HTTPException(status_code=400, detail="رقم الموديل هذا مستخدم بالفعل لمنتج آخر، اختر رقماً فريداً")
 
-        colors_data = json.loads(colors_json)
+        colors_data = _parse_product_inventory_groups(colors_json)
+        product_variants = _product_variants(colors_data[0]) if colors_data else []
         deleted_image_ids = json.loads(deleted_image_ids_json)
         qr_code_value = _product_qr_value(merchant_name, model_number)
         await _check_uploaded_qr_images(form, len(colors_data), qr_code_value)
 
-        # 4. التحقق من عدم حذف أي لون أو مقاس مرتبط بمبيعات أو فواتير سابقة
         sold_items_res = await _execute_db_query(
             supabase_admin.table("order_items")
-            .select("color_name, size_label")
+            .select("size_label")
             .eq("product_id", product_id)
         )
-        sold_combinations = {
-            (item.get("color_name"), item.get("size_label"))
+        sold_sizes = {
+            item.get("size_label")
             for item in (sold_items_res.data or [])
+            if item.get("size_label")
         }
+        new_sizes = {item["size_label"] for item in product_variants}
+        if sold_sizes - new_sizes:
+            raise HTTPException(
+                status_code=400,
+                detail="لا يمكن حذف مقاس مرتبط بمبيعات سابقة. يمكنك تصفير كميته بدلاً من حذفه.",
+            )
 
-        new_combinations = set()
-        for c in colors_data:
-            c_name = _product_color_name(c.get("color_name"))
-            for v in c.get("variants", []):
-                s_label = str(v.get("size_label", "")).strip()
-                if not s_label:
-                    s_label = "الافتراضي"
-                qty_val = int(v.get("stock_qty", 0))
-                if qty_val < 0:
-                    raise HTTPException(status_code=400, detail="كمية المخزون بالمقاس لا يمكن أن تكون سالبة")
-                new_combinations.add((c_name, s_label))
-
-        for sold_color, sold_size in sold_combinations:
-            if sold_color and sold_size and (sold_color, sold_size) not in new_combinations:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"لا يمكن حذف اللون ({sold_color}) والمقاس ({sold_size}) لارتباطه بفواتير ومبيعات سابقة. يمكنك تصفير كميته (0) بدلاً من حذفه."
-                )
+        old_colors_res = await _execute_db_query(
+            supabase_admin.table("products")
+            .select("product_colors(id), product_variants(id, size_label)")
+            .eq("id", product_id)
+            .eq("owner_id", user_id)
+        )
+        if not old_colors_res.data:
+            raise HTTPException(status_code=404, detail="المنتج غير موجود")
+        inventory = old_colors_res.data[0]
+        old_groups = inventory["product_colors"]
+        if len(old_groups) > 1:
+            raise HTTPException(status_code=409, detail="يجب معالجة مجموعات مخزون المنتج قبل تعديله")
+        old_variants = inventory["product_variants"]
+        old_by_size = {item["size_label"]: item["id"] for item in old_variants}
+        if len(old_by_size) != len(old_variants):
+            raise HTTPException(status_code=409, detail="توجد مقاسات مكررة في مخزون المنتج")
 
         prepared_images = []
         if model_number != old_model_number:
@@ -5104,87 +5039,68 @@ async def update_product(
                 .eq("id", image_id)
             )
 
-        # 7. تحديث الألوان والمقاسات والكميات بأمان بعد اجتياز فحص المبيعات التاريخية
-        old_colors_res = await _execute_db_query(
-            supabase_admin.table("product_colors")
-            .select("id")
-            .eq("product_id", product_id)
-        )
-        for col in (old_colors_res.data or []):
-            await _execute_db_query(
-                supabase_admin.table("product_variants")
-                .delete()
-                .eq("color_id", col["id"])
-            )
-        await _execute_db_query(
-            supabase_admin.table("product_colors")
-            .delete()
-            .eq("product_id", product_id)
-        )
-
-        for index, color_item in enumerate(colors_data):
-            color_name = _product_color_name(color_item.get("color_name"))
-
-            color_insert_data = {
-                "product_id": product_id,
-                "color_name": color_name,
-            }
-            if color_item.get("color_code"):
-                color_insert_data["color_code"] = color_item.get("color_code")
-
+        # Keep existing variant IDs so historical orders retain their stock links.
+        color_id = old_groups[0]["id"] if old_groups else None
+        if colors_data and color_id is None:
             color_res = await _execute_db_query(
-                supabase_admin.table("product_colors").insert(color_insert_data)
+                supabase_admin.table("product_colors").insert({"product_id": product_id})
             )
             if not color_res.data:
                 raise HTTPException(status_code=500, detail="تعذر حفظ مقاسات المنتج ومخزونه")
+            color_id = color_res.data[0]["id"]
 
-            if color_res.data:
-                color_id = color_res.data[0]["id"]
+        for variant in product_variants:
+            variant_id = old_by_size.get(variant["size_label"])
+            if variant_id:
+                variant_res = await _execute_db_query(
+                    supabase_admin.table("product_variants")
+                    .update({"stock_qty": variant["stock_qty"]})
+                    .eq("id", variant_id)
+                    .eq("product_id", product_id)
+                )
+            else:
+                variant_res = await _execute_db_query(
+                    supabase_admin.table("product_variants").insert({
+                        "product_id": product_id,
+                        **variant,
+                    })
+                )
+            if not variant_res.data:
+                raise HTTPException(status_code=409, detail="تعذر تحديث مقاس المنتج؛ يرجى إعادة المحاولة")
+        for size_label, variant_id in old_by_size.items():
+            if size_label not in new_sizes:
+                variant_res = await _execute_db_query(
+                    supabase_admin.table("product_variants")
+                    .delete()
+                    .eq("id", variant_id)
+                    .eq("product_id", product_id)
+                )
+                if not variant_res.data:
+                    raise HTTPException(status_code=409, detail="تعذر حذف مقاس المنتج؛ يرجى إعادة المحاولة")
 
-                variants = color_item.get("variants", [])
-                if not variants:
-                    variants = [{"size_label": "الافتراضي", "stock_qty": 0}]
+        for index, _ in enumerate(colors_data):
+            for img in form.getlist(f"color_images_{index}"):
+                if hasattr(img, "filename") and img.filename:
+                    image_bytes = await img.read()
+                    processed_bytes = await apply_qr_overlay(image_bytes, qr_code_value)
+                    file_name = f"col_{os.urandom(4).hex()}_{os.path.basename(img.filename)}"
+                    file_path = f"products/{product_id}/colors/{color_id}/{file_name}"
 
-                for variant in variants:
-                    size_label = str(variant.get("size_label", "")).strip()
-                    if not size_label:
-                        size_label = "الافتراضي"
-
-                    qty = int(variant.get("stock_qty", 0))
+                    await run_in_threadpool(
+                        supabase_admin.storage.from_("product-images").upload,
+                        file_path,
+                        processed_bytes,
+                        file_options={"content-type": "image/jpeg"},
+                    )
+                    public_url = supabase_admin.storage.from_("product-images").get_public_url(file_path)
 
                     await _execute_db_query(
-                        supabase_admin.table("product_variants").insert({
-                            "color_id": color_id,
-                            "size_label": size_label,
-                            "stock_qty": qty
+                        supabase_admin.table("product_images").insert({
+                            "product_id": product_id,
+                            "image_url": public_url,
+                            "image_type": "general"
                         })
                     )
-
-                # رفع صور الألوان الجديدة ودمج QR الموديل الحالي باستخدام الفهرس المطابق
-                color_images = form.getlist(f"color_images_{index}")
-                for img in color_images:
-                    if hasattr(img, "filename") and img.filename:
-                        image_bytes = await img.read()
-                        processed_bytes = await apply_qr_overlay(image_bytes, qr_code_value)
-                        file_name = f"col_{os.urandom(4).hex()}_{os.path.basename(img.filename)}"
-                        file_path = f"products/{product_id}/colors/{color_id}/{file_name}"
-
-                        await run_in_threadpool(
-                            supabase_admin.storage.from_("product-images").upload,
-                            file_path,
-                            processed_bytes,
-                            file_options={"content-type": "image/jpeg"},
-                        )
-                        public_url = supabase_admin.storage.from_("product-images").get_public_url(file_path)
-
-                        await _execute_db_query(
-                            supabase_admin.table("product_images").insert({
-                                "product_id": product_id,
-                                "color_id": color_id,
-                                "image_url": public_url,
-                                "image_type": "color"
-                            })
-                        )
 
         # 8. رفع الصور العامة الجديدة ودمج QR الموديل الحالي
         general_images = form.getlist("general_images")
