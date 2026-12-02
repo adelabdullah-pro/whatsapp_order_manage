@@ -1036,8 +1036,23 @@ def _product_variants(group: dict, default_stock: int = 0) -> list[dict]:
     normalized = []
     seen = set()
     for variant in variants:
-        label = str(variant.get("size_label") or "").strip() or "الافتراضي"
-        if label in seen:
+        weight_kg = _parse_optional_weight(variant.get("weight_kg"))
+        stored_weight = None
+        if weight_kg is not None:
+            try:
+                stored_weight = Decimal(str(weight_kg)).quantize(
+                    Decimal("0.001"), rounding=ROUND_HALF_UP
+                )
+            except InvalidOperation as error:
+                raise HTTPException(status_code=400, detail="قيمة وزن المقاس غير صالحة") from error
+            if stored_weight > Decimal("99999.999"):
+                raise HTTPException(status_code=400, detail="قيمة وزن المقاس غير صالحة")
+            label = f"وزن: {stored_weight:g} كغ"
+            identity = ("weight", str(stored_weight))
+        else:
+            label = str(variant.get("size_label") or "").strip() or "الافتراضي"
+            identity = ("size", label)
+        if identity in seen:
             raise HTTPException(status_code=400, detail="لا يمكن تكرار مقاس المنتج")
         try:
             raw_quantity = variant.get("stock_qty", 0)
@@ -1048,8 +1063,12 @@ def _product_variants(group: dict, default_stock: int = 0) -> list[dict]:
             raise HTTPException(status_code=400, detail="كمية المخزون غير صالحة") from error
         if quantity > 2147483647:
             raise HTTPException(status_code=400, detail="كمية المخزون غير صالحة")
-        seen.add(label)
-        normalized.append({"size_label": label, "stock_qty": quantity})
+        seen.add(identity)
+        normalized.append({
+            "size_label": label,
+            "stock_qty": quantity,
+            "weight_kg": float(stored_weight) if stored_weight is not None else None,
+        })
     return normalized
 
 
@@ -1516,7 +1535,7 @@ async def _legacy_receive_whatsapp_message(request: Request):
 
                     product = await _find_product_from_qr(
                         barcode_value,
-                        "*, product_colors(id, color_name, product_variants(id, size_label, stock_qty))",
+                        "*, product_colors(id, color_name, product_variants(id, size_label, stock_qty, weight_kg))",
                     )
 
                     if not product:
@@ -1991,6 +2010,24 @@ def find_requested_variant(caption: str, colors: list):
 
     color = colors[0]
     variants = color.get("product_variants", [])
+    weighted_variants = [
+        variant for variant in variants if variant.get("weight_kg") is not None
+    ]
+    if weighted_variants and len(weighted_variants) == len(variants):
+        requested_weights = _order_numbers(caption)
+        matched_variants = []
+        for variant in weighted_variants:
+            try:
+                variant_weight = float(variant["weight_kg"])
+            except (TypeError, ValueError):
+                continue
+            if any(math.isclose(float(value), variant_weight, abs_tol=0.001)
+                   for value in requested_weights):
+                matched_variants.append(variant)
+        if len(matched_variants) == 1:
+            return color, matched_variants[0], None
+        return color, None, "weight"
+
     sized_variants = [
         variant for variant in color.get("product_variants", [])
         if normalize_order_text(str(variant.get("size_label", ""))) not in NO_SIZE_LABELS
@@ -2092,7 +2129,7 @@ def advance_whatsapp_order_details(session: dict, text: str) -> dict:
         if missing:
             session["step"] = "details"
             return {"kind": "reply", "session_mode": "set", "session": session,
-                    "text": "أرسل المقاس المطلوب لإكمال الحجز."}
+                    "text": "أرسل المقاس أو الوزن المطلوب لإكمال الحجز."}
         if (variant.get("stock_qty") or 0) < 1:
             return {"kind": "reply", "session_mode": "clear",
                     "text": "عذراً، المقاس المطلوب غير متوفر حالياً. أرسل صورة منتج آخر."}
@@ -2133,7 +2170,7 @@ async def start_whatsapp_product_order(
 ) -> dict:
     product = await _find_product_from_qr(
         barcode,
-        "id, owner_id, model_number, name, retail_price, manual_stock_deduction, product_variants(id, size_label, stock_qty)",
+        "id, owner_id, model_number, name, retail_price, manual_stock_deduction, product_variants(id, size_label, stock_qty, weight_kg)",
     )
     if not product:
         return {"kind": "reply", "session_mode": "keep",
@@ -2606,7 +2643,7 @@ async def _whatsapp_product_reply(session: dict, analysis: dict) -> str:
     result = await _execute_db_query(
         supabase_admin.table("products")
         .select(
-            "name, retail_price, product_variants(size_label, stock_qty)"
+            "name, retail_price, product_variants(size_label, stock_qty, weight_kg)"
         )
         .eq("id", session["product_id"])
         .eq("owner_id", session["owner_id"])
@@ -4811,7 +4848,7 @@ def get_product_full_details(
     try:
         prod_res = (
             supabase_admin.table("products")
-            .select("*, product_colors(id), product_variants(id, size_label, stock_qty), product_images(id, image_url, image_type)")
+            .select("*, product_colors(id), product_variants(id, size_label, stock_qty, weight_kg), product_images(id, image_url, image_type)")
             .eq("id", product_id)
             .eq("owner_id", user_id)
             .single()
@@ -4954,7 +4991,7 @@ async def update_product(
 
         old_colors_res = await _execute_db_query(
             supabase_admin.table("products")
-            .select("product_colors(id), product_variants(id, size_label)")
+            .select("product_colors(id), product_variants(id, size_label, weight_kg)")
             .eq("id", product_id)
             .eq("owner_id", user_id)
         )
@@ -5054,7 +5091,10 @@ async def update_product(
             if variant_id:
                 variant_res = await _execute_db_query(
                     supabase_admin.table("product_variants")
-                    .update({"stock_qty": variant["stock_qty"]})
+                    .update({
+                        "stock_qty": variant["stock_qty"],
+                        "weight_kg": variant["weight_kg"],
+                    })
                     .eq("id", variant_id)
                     .eq("product_id", product_id)
                 )
