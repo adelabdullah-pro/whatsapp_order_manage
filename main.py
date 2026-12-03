@@ -3660,11 +3660,6 @@ async def scan_product_image(
     file: UploadFile = File(...),
     user_id: str = Depends(require_store_permission("pos.sell")),
 ):
-    if file.content_type and not file.content_type.startswith("image/"):
-        raise HTTPException(
-            status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
-            detail="الملف المرفوع ليس صورة مدعومة",
-        )
     image_bytes = await file.read(MAX_SCAN_IMAGE_BYTES + 1)
     if len(image_bytes) > MAX_SCAN_IMAGE_BYTES:
         raise HTTPException(
