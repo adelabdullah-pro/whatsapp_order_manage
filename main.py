@@ -724,7 +724,11 @@ def _product_qr_value(merchant_name: str, model_number: str) -> str:
     return json.dumps([merchant_name, model_number], ensure_ascii=False, separators=(",", ":"))
 
 
-async def _find_product_from_qr(qr_value: str, columns: str) -> Optional[dict]:
+async def _find_product_from_qr(
+    qr_value: str,
+    columns: str,
+    owner_id: Optional[str] = None,
+) -> Optional[dict]:
     value = qr_value.strip()
     merchant_name = None
     if value.startswith("["):
@@ -745,6 +749,8 @@ async def _find_product_from_qr(qr_value: str, columns: str) -> Optional[dict]:
         return None
 
     query = supabase_admin.table("products").select(columns).neq("status", "archived")
+    if owner_id is not None:
+        query = query.eq("owner_id", owner_id)
     query = (
         query.eq("model_number", model_number)
         if merchant_name is not None
@@ -3647,6 +3653,56 @@ def _decode_whatsapp_image(image_bytes: bytes) -> Optional[str]:
 
     print("QR not found in the original or cropped image")
     return None
+
+
+@app.post("/api/products/scan-image")
+async def scan_product_image(
+    file: UploadFile = File(...),
+    user_id: str = Depends(require_store_permission("pos.sell")),
+):
+    if file.content_type and not file.content_type.startswith("image/"):
+        raise HTTPException(
+            status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+            detail="الملف المرفوع ليس صورة مدعومة",
+        )
+    image_bytes = await file.read(MAX_SCAN_IMAGE_BYTES + 1)
+    if len(image_bytes) > MAX_SCAN_IMAGE_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail="حجم الصورة يتجاوز الحد المسموح (10 ميغابايت)",
+        )
+    if not image_bytes:
+        raise HTTPException(status_code=422, detail="الصورة المرفوعة فارغة")
+
+    try:
+        qr_value = await run_in_threadpool(_decode_whatsapp_image, image_bytes)
+        if not qr_value:
+            raise HTTPException(
+                status_code=422,
+                detail="لم يتم العثور على باركود واضح في الصورة",
+            )
+        product = await _find_product_from_qr(
+            qr_value,
+            "id,owner_id,model_number,name,retail_price",
+            owner_id=user_id,
+        )
+        if not product:
+            raise HTTPException(
+                status_code=404,
+                detail="الباركود لا يطابق منتجاً متاحاً في متجرك",
+            )
+        return {
+            "status": "success",
+            "data": {
+                key: product.get(key)
+                for key in ("id", "model_number", "name", "retail_price")
+            },
+        }
+    except HTTPException:
+        raise
+    except Exception as error:
+        print("❌ Error scanning product image:", repr(error))
+        raise HTTPException(status_code=500, detail="تعذر قراءة باركود المنتج") from error
 
 
 async def download_and_decode_whatsapp_image(media_id: str) -> Optional[str]:
