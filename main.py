@@ -4230,6 +4230,60 @@ def create_manual_order(
         raise HTTPException(status_code=500, detail="تعذر تسجيل الطلب اليدوي") from error
 
 
+@app.get("/api/customers/suggestions")
+def get_customer_suggestions(
+    query: str,
+    user_id: str = Depends(require_store_permission("pos.sell")),
+):
+    search_term = query.strip()[:100]
+    if not search_term:
+        return {"status": "success", "data": []}
+
+    escaped_search = (
+        search_term.replace("\\", "\\\\")
+        .replace("%", "\\%")
+        .replace("_", "\\_")
+        .replace('"', '\\"')
+    )
+    try:
+        suggestions = []
+        seen_names = set()
+        offset = 0
+        page_size = 1000
+        while True:
+            response = (
+                supabase_admin.table("customer_baskets")
+                .select("customer_name, customer_phone")
+                .eq("owner_id", user_id)
+                .ilike("customer_name", f"%{escaped_search}%")
+                .order("created_at", desc=True)
+                .range(offset, offset + page_size - 1)
+                .execute()
+            )
+            rows = response.data or []
+            for row in rows:
+                name = (row.get("customer_name") or "").strip()
+                normalized_name = name.casefold()
+                if (
+                    not name
+                    or normalized_name == "عميل واتساب".casefold()
+                    or normalized_name in seen_names
+                ):
+                    continue
+                seen_names.add(normalized_name)
+                suggestions.append({
+                    "customer_name": name,
+                    "customer_phone": row.get("customer_phone") or "",
+                })
+            if len(rows) < page_size:
+                break
+            offset += len(rows)
+        return {"status": "success", "data": suggestions}
+    except Exception as error:
+        print("❌ Error fetching customer suggestions:", repr(error))
+        raise HTTPException(status_code=500, detail="تعذر جلب أسماء العملاء") from error
+
+
 # ==================== مسار إنشاء طلب جديد (للبيع الفوري POS) ====================
 @app.post("/api/orders")
 def create_order(
