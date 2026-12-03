@@ -4102,6 +4102,134 @@ class CreateOrderSchema(BaseModel):
     order_items: List[OrderItemSchema]
     status: Optional[str] = "completed"
 
+
+class ManualOrderSchema(BaseModel):
+    customer_name: str
+    customer_phone: str
+    shipping_address: Optional[str] = ""
+    customer_notes: Optional[str] = ""
+    delivery_fee: float = 0.0
+    discount: float = 0.0
+    order_items: List[OrderItemSchema]
+
+
+@app.post("/api/orders/manual")
+def create_manual_order(
+    order_data: ManualOrderSchema,
+    user_id: str = Depends(require_store_permission("pos.sell")),
+):
+    customer_name = order_data.customer_name.strip()
+    customer_phone = order_data.customer_phone.strip()
+    shipping_address = (order_data.shipping_address or "").strip()
+    notes = (order_data.customer_notes or "").strip()
+    if not customer_name or len(customer_name) > 200:
+        raise HTTPException(status_code=422, detail="اسم العميل مطلوب")
+    if not customer_phone or len(customer_phone) > 50:
+        raise HTTPException(status_code=422, detail="رقم هاتف العميل مطلوب")
+    if len(shipping_address) > 1000 or len(notes) > 2000:
+        raise HTTPException(status_code=422, detail="بيانات تجهيز الطلب طويلة جدًا")
+    if (
+        not math.isfinite(order_data.delivery_fee)
+        or order_data.delivery_fee < 0
+        or not math.isfinite(order_data.discount)
+        or order_data.discount < 0
+    ):
+        raise HTTPException(status_code=422, detail="رسوم التوصيل أو الخصم غير صالحة")
+    if not order_data.order_items or len(order_data.order_items) > 100:
+        raise HTTPException(status_code=422, detail="يجب إضافة منتجات للطلب")
+
+    seen_variants = set()
+    subtotal = 0.0
+    items_payload = []
+    for item in order_data.order_items:
+        if (
+            not item.product_id
+            or not item.variant_id
+            or item.variant_id in seen_variants
+            or item.quantity < 1
+            or item.quantity > 2147483647
+            or not math.isfinite(item.unit_price)
+            or item.unit_price < 0
+        ):
+            raise HTTPException(status_code=422, detail="بيانات المنتجات غير صالحة")
+        seen_variants.add(item.variant_id)
+        line_total = item.unit_price * item.quantity
+        if not math.isfinite(line_total):
+            raise HTTPException(status_code=422, detail="قيمة المنتج المطلوبة غير صالحة")
+        subtotal += line_total
+        if not math.isfinite(subtotal):
+            raise HTTPException(status_code=422, detail="إجمالي المنتجات غير صالح")
+        items_payload.append({
+            "product_id": item.product_id,
+            "variant_id": item.variant_id,
+            "product_name": item.product_name,
+            "model_number": item.model_number,
+            "size_label": item.size_label,
+            "unit_price": item.unit_price,
+            "quantity": item.quantity,
+            "line_total": line_total,
+        })
+
+    if order_data.discount > subtotal:
+        raise HTTPException(status_code=422, detail="الخصم لا يمكن أن يتجاوز قيمة المنتجات")
+
+    total = subtotal + order_data.delivery_fee - order_data.discount
+    if not math.isfinite(total):
+        raise HTTPException(status_code=422, detail="إجمالي الطلب غير صالح")
+    order_payload = {
+        "owner_id": user_id,
+        "customer_name": customer_name,
+        "customer_phone": customer_phone,
+        "source": "whatsapp",
+        "status": "pending",
+        "payment_status": "unpaid",
+        "paid_at": None,
+        "subtotal": subtotal,
+        "delivery_fee": order_data.delivery_fee,
+        "discount": order_data.discount,
+        "total": total,
+        "currency": "YER",
+        "shipping_address": shipping_address or "غير محدد",
+        "customer_notes": "طلب يدوي أُنشئ من تبويب الطلبات"
+        + (f"\n{notes}" if notes else ""),
+    }
+
+    try:
+        result = supabase_admin.rpc(
+            "create_pos_order",
+            {
+                "p_owner_id": user_id,
+                "p_order_payload": order_payload,
+                "p_items": items_payload,
+            },
+        ).execute().data
+        if isinstance(result, list) and result:
+            result = result[0]
+        if not isinstance(result, dict) or not result.get("order_id") or not result.get("data"):
+            raise RuntimeError("Invalid manual order creation response")
+        return {
+            "status": "success",
+            "message": "تم تسجيل الطلب اليدوي وإضافته إلى الطلبات",
+            "order_id": result["order_id"],
+            "data": result["data"],
+        }
+    except HTTPException:
+        raise
+    except Exception as error:
+        print("❌ Error creating manual order:", repr(error))
+        if "INSUFFICIENT_INVENTORY" in str(error):
+            raise HTTPException(
+                status_code=409,
+                detail="المخزون غير كافٍ لأحد المنتجات المطلوبة",
+            ) from error
+        if "Invalid POS variant or owner" in str(error):
+            raise HTTPException(
+                status_code=422,
+                detail="أحد المنتجات لم يعد متاحًا في متجرك",
+            ) from error
+        raise HTTPException(status_code=500, detail="تعذر تسجيل الطلب اليدوي") from error
+
+
 # ==================== مسار إنشاء طلب جديد (للبيع الفوري POS) ====================
 @app.post("/api/orders")
 def create_order(
