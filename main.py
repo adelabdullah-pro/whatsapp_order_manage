@@ -46,6 +46,7 @@ from reportlab.lib.pagesizes import A4
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.pdfgen import canvas
+from push_notifications import hash_push_token, send_new_order_notification
 
 
 load_dotenv()
@@ -53,6 +54,7 @@ load_dotenv()
 app = FastAPI(title="Auth API with Supabase")
 whatsapp_text_log = logging.getLogger("uvicorn.error.whatsapp_text")
 store_member_logger = logging.getLogger("uvicorn.error.store_members")
+push_notification_logger = logging.getLogger("uvicorn.error.push_notifications")
 
 
 class BarcodeValidationError(HTTPException):
@@ -3036,6 +3038,25 @@ def save_whatsapp_order(sender_phone: str, session: dict, message_id: str):
         or type(result.get("manual_stock_deduction")) is not bool
     ):
         raise RuntimeError("Invalid WhatsApp order confirmation response")
+    if result["order_id"] and result.get("created") is True:
+        try:
+            send_new_order_notification(
+                supabase_admin,
+                str(session.get("owner_id") or ""),
+                str(result["order_id"]),
+            )
+        except Exception:
+            push_notification_logger.exception(
+                "Failed to send push notification for WhatsApp order %s",
+                result["order_id"],
+            )
+    elif result["order_id"] and result.get("created") is not False:
+        push_notification_logger.error(
+            "Skipped push notification for WhatsApp order %s: "
+            "database RPC response lacks the created flag; apply "
+            "whatsapp_atomic_orders.sql",
+            result["order_id"],
+        )
     return result
 
 
@@ -4162,6 +4183,40 @@ class ManualOrderSchema(BaseModel):
     delivery_fee: float = 0.0
     discount: float = 0.0
     order_items: List[OrderItemSchema]
+
+
+class PushTokenSchema(BaseModel):
+    token: str
+
+
+@app.put("/api/push-tokens")
+def register_push_token(
+    payload: PushTokenSchema,
+    owner_id: str = Depends(require_store_permission("orders.view")),
+):
+    token = payload.token.strip()
+    if not token or len(token) > 4096:
+        raise HTTPException(status_code=422, detail="رمز إشعارات الجهاز غير صالح")
+
+    try:
+        supabase_admin.table("device_push_tokens").upsert(
+            {
+                "token_hash": hash_push_token(token),
+                "token": token,
+                "owner_id": owner_id,
+                "platform": "android",
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            },
+            on_conflict="token_hash",
+        ).execute()
+    except Exception as error:
+        push_notification_logger.exception("Failed to register Android push token")
+        raise HTTPException(
+            status_code=503,
+            detail="تعذر تسجيل إشعارات هذا الجهاز",
+        ) from error
+
+    return {"status": "success"}
 
 
 @app.post("/api/orders/manual")
