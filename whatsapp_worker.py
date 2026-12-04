@@ -240,6 +240,36 @@ async def deliver_outbox(job: dict, client: httpx.AsyncClient) -> None:
     raise ValueError("Unknown outgoing message type")
 
 
+async def notify_order_owner(message_id: str) -> None:
+    try:
+        response = await main._execute_db_query(
+            main.supabase_admin.table("orders")
+            .select("id, owner_id")
+            .eq("whatsapp_message_id", message_id)
+            .eq("source", "whatsapp")
+            .limit(1)
+        )
+        orders = response.data or []
+        if not orders:
+            log.error(
+                "Could not find WhatsApp order %s after its message was completed",
+                message_id,
+            )
+            return
+        order = orders[0]
+        await run_in_threadpool(
+            main.send_new_order_notification,
+            main.supabase_admin,
+            str(order.get("owner_id") or ""),
+            str(order.get("id") or ""),
+        )
+    except Exception:
+        log.exception(
+            "Failed to send push notification for WhatsApp message %s",
+            message_id,
+        )
+
+
 async def renew_lease(kind: str, job: dict, lost: asyncio.Event) -> None:
     name = "renew_whatsapp_message_lease" if kind == "inbox" else "renew_whatsapp_outbox_lease"
     while True:
@@ -280,6 +310,8 @@ async def process_claim(
             completed = await rpc("finish_whatsapp_outbox", params)
         if completed is not True:
             raise RuntimeError("WhatsApp completion rejected")
+        if kind == "inbox" and action.get("kind") == "order":
+            await notify_order_owner(job["message_id"])
     except asyncio.CancelledError:
         raise
     except Exception as error:
