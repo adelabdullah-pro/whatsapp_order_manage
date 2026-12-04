@@ -848,7 +848,7 @@ def _qr_image_for_size(qr_data: str, image_size: tuple[int, int]) -> Image.Image
     width, height = image_size
     box_size = max(3, (max(width, height) * 4 + 799) // 800)
     qr_width = (qr_img.width // 3) * box_size
-    if width < qr_width + 30 or height < qr_width + 30:
+    if width < qr_width + 30:
         raise HTTPException(
             status_code=400,
             detail="أبعاد الصورة لا تكفي لباركود واضح، اختر صورة أعرض أو أقصر",
@@ -920,13 +920,17 @@ def _apply_qr_overlay_sync(
     _draw_model_number(base_image, model_number)
     qr_img = _qr_image_for_size(qr_data, base_image.size)
     margin = 15
-    position_x = base_w - qr_img.width - margin
-    position_y = base_h - qr_img.height - margin
+    barcode_area_height = qr_img.height + (margin * 2)
+    final_height = base_h + barcode_area_height
+    composed_image = Image.new("RGBA", (base_w, final_height), "white")
+    composed_image.paste(base_image, (0, 0), base_image)
+    position_x = (base_w - qr_img.width) // 2
+    position_y = base_h + margin
 
-    base_image.paste(qr_img, (position_x, position_y), qr_img)
+    composed_image.paste(qr_img, (position_x, position_y), qr_img)
 
     output_io = io.BytesIO()
-    final_image = base_image.convert("RGB")
+    final_image = composed_image.convert("RGB")
 
     final_image.save(
         output_io,
