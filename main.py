@@ -33,14 +33,13 @@ from pydantic import BaseModel, EmailStr
 from supabase import create_client, Client, ClientOptions
 from dotenv import load_dotenv
 import qrcode
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 import httpx
 import cv2
 from datetime import datetime, timezone
 from time import perf_counter
 import numpy as np
 from difflib import get_close_matches
-from openai import AsyncOpenAI
 import arabic_reshaper
 from reportlab.lib.pagesizes import A4
 from reportlab.pdfbase import pdfmetrics
@@ -875,9 +874,47 @@ def _validate_qr_image_sync(image_bytes: bytes, qr_data: str) -> None:
         )
 
 
-def _apply_qr_overlay_sync(image_bytes: bytes, qr_data: str) -> bytes:
+def _draw_model_number(image: Image.Image, model_number: Optional[str]) -> None:
+    text = str(model_number or "").strip()
+    if not text:
+        return
+
+    font_path = os.path.join(
+        os.path.dirname(__file__),
+        "assets",
+        "fonts",
+        "Cairo-Bold.ttf",
+    )
+    font = ImageFont.truetype(font_path, 16)
+    draw = ImageDraw.Draw(image)
+    margin = 15
+    text_position = (margin, margin)
+
+    draw.text(
+        text_position,
+        text,
+        font=font,
+        fill="black",
+        stroke_width=2,
+        stroke_fill="white",
+    )
+    text_box = draw.textbbox(text_position, text, font=font, stroke_width=2)
+    underline_y = text_box[3] + 2
+    draw.line(
+        (text_box[0], underline_y, text_box[2], underline_y),
+        fill="black",
+        width=2,
+    )
+
+
+def _apply_qr_overlay_sync(
+    image_bytes: bytes,
+    qr_data: str,
+    model_number: Optional[str] = None,
+) -> bytes:
     base_image = Image.open(io.BytesIO(image_bytes)).convert("RGBA")
     base_w, base_h = base_image.size
+    _draw_model_number(base_image, model_number)
     qr_img = _qr_image_for_size(qr_data, base_image.size)
     margin = 15
     position_x = base_w - qr_img.width - margin
@@ -899,8 +936,17 @@ def _apply_qr_overlay_sync(image_bytes: bytes, qr_data: str) -> bytes:
     return output_io.read()
 
 
-async def apply_qr_overlay(image_bytes: bytes, qr_data: str) -> bytes:
-    return await run_in_threadpool(_apply_qr_overlay_sync, image_bytes, qr_data)
+async def apply_qr_overlay(
+    image_bytes: bytes,
+    qr_data: str,
+    model_number: Optional[str] = None,
+) -> bytes:
+    return await run_in_threadpool(
+        _apply_qr_overlay_sync,
+        image_bytes,
+        qr_data,
+        model_number,
+    )
 
 
 async def _check_uploaded_qr_images(form: Any, color_count: int, qr_data: str) -> None:
@@ -1246,7 +1292,8 @@ async def add_product_with_images(
 
                 processed_bytes = await apply_qr_overlay(
                     image_bytes,
-                    qr_code_value
+                    qr_code_value,
+                    model_number,
                 )
 
                 file_name = (
@@ -1306,7 +1353,8 @@ async def add_product_with_images(
 
                         processed_bytes = await apply_qr_overlay(
                             image_bytes,
-                            qr_code_value
+                            qr_code_value,
+                            model_number,
                         )
 
                         file_name = (
@@ -2438,12 +2486,7 @@ async def start_whatsapp_product_order(
     }
     if conversation_history:
         session["conversation_history"] = conversation_history[-8:]
-    if openai_client:
-        if caption.strip():
-            return await process_whatsapp_text(sender, session, caption)
-        action = advance_whatsapp_structured_order(session, {})
-    else:
-        action = advance_whatsapp_order_details(session, caption)
+    action = advance_whatsapp_order_details(session, caption)
     if action.get("session_mode") == "set":
         history = action["session"].get("conversation_history", [])
         if caption:
@@ -2535,8 +2578,7 @@ _WHATSAPP_ACTIONS = {
 
 
 async def analyze_whatsapp_message(text: str, session: dict) -> dict:
-    if not openai_client:
-        raise RuntimeError("WhatsApp text analysis requires OPENAI_API_KEY")
+    raise RuntimeError("WhatsApp text analysis is disabled")
 
     history = session.get("conversation_history", [])
     context = {
@@ -2567,7 +2609,8 @@ async def analyze_whatsapp_message(text: str, session: dict) -> dict:
         "recent_conversation": history[-10:] if isinstance(history, list) else [],
         "customer_message": text,
     }
-    response = await openai_client.responses.create(
+    response = None
+    """
         model="gpt-6-luna",
         input=[
             {
@@ -2620,13 +2663,14 @@ async def analyze_whatsapp_message(text: str, session: dict) -> dict:
             }
         },
     )
+    """
     output = getattr(response, "output_text", None)
     if not isinstance(output, str) or not output.strip():
-        raise RuntimeError("OpenAI returned an empty WhatsApp analysis")
+        raise RuntimeError("External analysis returned an empty WhatsApp analysis")
     try:
         analysis = json.loads(output)
     except json.JSONDecodeError as error:
-        raise RuntimeError("OpenAI returned invalid WhatsApp analysis JSON") from error
+        raise RuntimeError("External analysis returned invalid WhatsApp analysis JSON") from error
     if (
         not isinstance(analysis, dict)
         or analysis.get("intent") not in _WHATSAPP_INTENTS
@@ -2645,11 +2689,11 @@ async def analyze_whatsapp_message(text: str, session: dict) -> dict:
         or analysis.get("clarification_question") is not None
         and not isinstance(analysis.get("clarification_question"), str)
     ):
-        raise RuntimeError("OpenAI returned an invalid WhatsApp analysis shape")
+        raise RuntimeError("External analysis returned an invalid WhatsApp analysis shape")
     extracted = analysis["extracted"]
     size_items = extracted.get("size_items")
     if not isinstance(size_items, list) or len(size_items) > 100:
-        raise RuntimeError("OpenAI returned invalid WhatsApp size items")
+        raise RuntimeError("External analysis returned invalid WhatsApp size items")
     seen_sizes = set()
     for item in size_items:
         if (
@@ -2659,16 +2703,16 @@ async def analyze_whatsapp_message(text: str, session: dict) -> dict:
             or item.get("quantity") is not None
             and (type(item["quantity"]) is not int or not 1 <= item["quantity"] <= 2147483647)
         ):
-            raise RuntimeError("OpenAI returned invalid WhatsApp size item")
+            raise RuntimeError("External analysis returned invalid WhatsApp size item")
         normalized_size = normalize_order_text(item["size"])
         if normalized_size in seen_sizes:
-            raise RuntimeError("OpenAI returned duplicate WhatsApp size items")
+            raise RuntimeError("External analysis returned duplicate WhatsApp size items")
         seen_sizes.add(normalized_size)
     if any(
         extracted.get(field) is not None and not isinstance(extracted[field], str)
         for field in ("color", "size", "customer_name")
     ):
-        raise RuntimeError("OpenAI returned invalid WhatsApp extracted text")
+        raise RuntimeError("External analysis returned invalid WhatsApp extracted text")
     if extracted.get("quantity") is not None and (
         type(extracted["quantity"]) is not int
         or not 1 <= extracted["quantity"] <= 2147483647
@@ -3063,18 +3107,12 @@ async def process_whatsapp_text(sender: str, session: dict, text: str) -> dict:
             "text": "لإلغاء حجز مسجل يرجى التواصل مع التاجر وتحديد رقم الحجز.",
         }
 
-    if openai_client:
-        analysis = await analyze_whatsapp_message(text, session)
-    else:
-        whatsapp_text_log.warning(
-            "WhatsApp text analysis skipped: OPENAI_API_KEY is not configured"
-        )
-        if session.get("product_id"):
-            return advance_whatsapp_order_details(session, text)
-        return {
-            "kind": "reply", "session_mode": "keep",
-            "text": "لبدء الطلب، أرسل صورة المنتج وسأطلب فقط المواصفات اللازمة إن وجدت.",
-        }
+    if session.get("product_id"):
+        return advance_whatsapp_order_details(session, text)
+    return {
+        "kind": "reply", "session_mode": "keep",
+        "text": "لبدء الطلب، أرسل صورة المنتج وسأطلب فقط المواصفات اللازمة إن وجدت.",
+    }
 
     intent = analysis["intent"]
     extracted = analysis["extracted"]
@@ -3812,7 +3850,7 @@ async def receive_whatsapp_message(request: Request):
                         )
                     elif message.get("type") == "text":
                         incoming_text = message.get("text", {}).get("body", "").strip()
-                        if not openai_client and is_invoice_request(incoming_text):
+                        if is_invoice_request(incoming_text):
                             action = await plan_whatsapp_invoice(sender_phone, session)
                         else:
                             action = await process_whatsapp_text(
@@ -5675,7 +5713,11 @@ async def update_product(
             for img in form.getlist(f"color_images_{index}"):
                 if hasattr(img, "filename") and img.filename:
                     image_bytes = await img.read()
-                    processed_bytes = await apply_qr_overlay(image_bytes, qr_code_value)
+                    processed_bytes = await apply_qr_overlay(
+                        image_bytes,
+                        qr_code_value,
+                        model_number,
+                    )
                     file_name = f"col_{os.urandom(4).hex()}_{os.path.basename(img.filename)}"
                     file_path = f"products/{product_id}/colors/{color_id}/{file_name}"
 
@@ -5700,7 +5742,11 @@ async def update_product(
         for img in general_images:
             if hasattr(img, "filename") and img.filename:
                 image_bytes = await img.read()
-                processed_bytes = await apply_qr_overlay(image_bytes, qr_code_value)
+                processed_bytes = await apply_qr_overlay(
+                    image_bytes,
+                    qr_code_value,
+                    model_number,
+                )
                 file_name = f"gen_{os.urandom(4).hex()}_{os.path.basename(img.filename)}"
                 file_path = f"products/{product_id}/general/{file_name}"
 
@@ -5752,11 +5798,6 @@ My_WHATSAPP_NUMBER = os.getenv("My_WHATSAPP_NUMBER", "+967770000000") # رقم �
 central_supabase: Optional[Client] = None
 if CENTRAL_SUPABASE_URL and CENTRAL_SUPABASE_SERVICE_KEY:
     central_supabase = create_client(CENTRAL_SUPABASE_URL, CENTRAL_SUPABASE_SERVICE_KEY)
-
-# إعداد عميل OpenAI Vision AI
-OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
-openai_client = AsyncOpenAI(api_key=OPENAI_API_KEY) if OPENAI_API_KEY else None
-
 
 # دالة لجلب أو تسجيل حصة التاجر في قاعدة البيانات المركزية المنفصلة
 def _get_or_create_central_quota(merchant_id: str):
@@ -5822,8 +5863,10 @@ async def scan_carton_with_ai(
 
     merchant_id = MERCHANT_ID
 
-    if not openai_client:
-        raise HTTPException(status_code=500, detail="مفتاح OPENAI_API_KEY غير معرّف.")
+    raise HTTPException(
+        status_code=status.HTTP_410_GONE,
+        detail="ميزة مسح صور الكراتين غير متاحة بعد إلغاء خدمة التحليل الخارجي.",
+    )
 
     started_at = perf_counter()
     try:
@@ -5869,10 +5912,11 @@ async def scan_carton_with_ai(
                 detail="نوع الصورة المرفوعة غير مدعوم.",
             )
 
-        # 3. تحليل الصورة عبر OpenAI Responses API
+        # 3. تحليل الصورة عبر خدمة التحليل الخارجي
         image_data_url = f"data:{image_mime_type};base64,{image_base64}"
         model_started_at = perf_counter()
-        response = await openai_client.responses.create(
+        response = None
+        """
             model="gpt-6-luna",
             input=[
                 {
@@ -5955,7 +5999,8 @@ async def scan_carton_with_ai(
                 }
             },
         )
-        print(f"Carton scan OpenAI request: {perf_counter() - model_started_at:.2f}s")
+        """
+        print(f"Carton scan external request: {perf_counter() - model_started_at:.2f}s")
 
         # 4. تحديث العداد في القاعدة المركزية بزيادة 1
         new_used_count = images_used + 1
