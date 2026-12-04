@@ -919,13 +919,11 @@ def _apply_qr_overlay_sync(
     base_w, base_h = base_image.size
     _draw_model_number(base_image, model_number)
     qr_img = _qr_image_for_size(qr_data, base_image.size)
-    margin = 15
-    barcode_area_height = qr_img.height + (margin * 2)
-    final_height = base_h + barcode_area_height
+    final_height = base_h + qr_img.height
     composed_image = Image.new("RGBA", (base_w, final_height), "white")
     composed_image.paste(base_image, (0, 0), base_image)
     position_x = (base_w - qr_img.width) // 2
-    position_y = base_h + margin
+    position_y = base_h
 
     composed_image.paste(qr_img, (position_x, position_y), qr_img)
 
