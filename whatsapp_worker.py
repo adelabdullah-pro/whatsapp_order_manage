@@ -184,10 +184,10 @@ async def plan_message(
 
     if message.get("type") == "text":
         incoming_text = (message.get("text") or {}).get("body", "").strip()
-        if not main.openai_client and main.is_invoice_request(incoming_text):
+        if main.is_invoice_request(incoming_text):
             return await main.plan_whatsapp_invoice(sender, session)
         if (
-            pending and not main.openai_client
+            pending
             and incoming_text.casefold() not in {"إلغاء", "الغاء", "cancel", "reset"}
         ):
             return reply(
