@@ -1,4 +1,5 @@
 fastapi
+opentelemetry-api>=1.44.0,<2.0.0
 uvicorn
 supabase
 python-dotenv
@@ -7,8 +8,6 @@ Pillow
 httpx
 numpy<2.0.0
 opencv-python-headless==4.9.0.80
-email-validator
-python-multipart
 reportlab
 arabic-reshaper
 python-bidi
