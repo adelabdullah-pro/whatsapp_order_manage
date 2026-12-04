@@ -50,7 +50,10 @@ from push_notifications import hash_push_token, send_new_order_notification
 
 load_dotenv()
 
-app = FastAPI(title="Auth API with Supabase")
+app = FastAPI(
+    title="Auth API with Supabase",
+    telemetry={"tracing": False, "metrics": False, "logs": False},
+)
 whatsapp_text_log = logging.getLogger("uvicorn.error.whatsapp_text")
 store_member_logger = logging.getLogger("uvicorn.error.store_members")
 push_notification_logger = logging.getLogger("uvicorn.error.push_notifications")
