@@ -1250,6 +1250,20 @@ async def add_product_with_images(
             _product_variants(colors_data[0], colors_data[0].get("stock_qty", 0))
             if colors_data else []
         )
+        general_images = form.getlist("general_images")
+        color_images = [
+            image
+            for index in range(len(colors_data))
+            for image in form.getlist(f"color_images_{index}")
+        ]
+        if not any(
+            hasattr(image, "filename") and image.filename
+            for image in [*general_images, *color_images]
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="يجب رفع صورة واحدة على الأقل قبل حفظ المنتج",
+            )
         qr_code_value = _product_qr_value(product_id)
         await _check_uploaded_qr_images(form, len(colors_data), qr_code_value)
 
@@ -1283,8 +1297,6 @@ async def add_product_with_images(
 
         if str(prod_res.data[0]["id"]) != product_id:
             raise RuntimeError("Product insert returned an unexpected identifier")
-
-        general_images = form.getlist("general_images")
 
         for img in general_images:
             if hasattr(img, "filename") and img.filename:
