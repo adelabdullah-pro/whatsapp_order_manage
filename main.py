@@ -2013,56 +2013,6 @@ def color_terms_match(caption: str, color_name: str) -> bool:
     return any(f" {name} " in normalized_caption for name in accepted_names)
 
 
-def find_requested_variant(caption: str, colors: list):
-    normalized_caption = f" {normalize_order_text(caption)} "
-    if len(colors) != 1:
-        return None, None, "inventory"
-
-    color = colors[0]
-    variants = color.get("product_variants", [])
-    weighted_variants = [
-        variant for variant in variants
-        if variant.get("weight_kg_min") is not None
-        and variant.get("weight_kg_max") is not None
-    ]
-    if weighted_variants and len(weighted_variants) == len(variants):
-        requested_weights = _order_numbers(caption)
-        matched_variants = []
-        for variant in weighted_variants:
-            try:
-                variant_min = float(variant["weight_kg_min"])
-                variant_max = float(variant["weight_kg_max"])
-            except (TypeError, ValueError):
-                continue
-            if any(variant_min <= float(value) <= variant_max
-                   for value in requested_weights):
-                matched_variants.append(variant)
-        if len(matched_variants) == 1:
-            return color, matched_variants[0], None
-        return color, None, "weight"
-
-    sized_variants = [
-        variant for variant in color.get("product_variants", [])
-        if normalize_order_text(str(variant.get("size_label", ""))) not in NO_SIZE_LABELS
-    ]
-    if sized_variants:
-        matched_variants = [
-            variant for variant in sized_variants
-            if f" {normalize_order_text(str(variant.get('size_label', '')))} " in normalized_caption
-        ]
-        if len(matched_variants) != 1:
-            return color, None, "size"
-        return color, matched_variants[0], None
-
-    default_variants = [
-        variant for variant in variants
-        if normalize_order_text(str(variant.get("size_label", ""))) in NO_SIZE_LABELS
-    ]
-    if len(default_variants) != 1:
-        return color, None, "inventory"
-    return color, default_variants[0], None
-
-
 _ORDER_NUMBER = re.compile(r"(?<![\w.])[-+]?\d+(?:[.٫,]\d+)?(?![\w.])")
 
 
@@ -2075,28 +2025,219 @@ def _order_numbers(text: str) -> list[str]:
             for match in _ORDER_NUMBER.finditer(normalized)]
 
 
+def _variant_size_key(variant: dict) -> str:
+    size = normalize_order_text(str(variant.get("size_label") or ""))
+    return "__default__" if size in NO_SIZE_LABELS or not size else size
+
+
+def _variant_weight_range(variant: dict) -> Optional[tuple[float, float]]:
+    minimum = variant.get("weight_kg_min")
+    maximum = variant.get("weight_kg_max")
+    if minimum is None and maximum is None:
+        return None
+    try:
+        minimum_value = float(minimum)
+        maximum_value = float(maximum)
+    except (TypeError, ValueError) as error:
+        raise ValueError("Invalid variant weight range") from error
+    if (
+        not math.isfinite(minimum_value)
+        or not math.isfinite(maximum_value)
+        or minimum_value <= 0
+        or maximum_value <= minimum_value
+    ):
+        raise ValueError("Invalid variant weight range")
+    return minimum_value, maximum_value
+
+
+def _normalized_order_text_for_matching(text: str) -> str:
+    return re.sub(r"(?<!\w)و(?=\w)", "", normalize_order_text(text))
+
+
+def _resolve_product_variant(
+    variants: list,
+    requested_size: Optional[str] = None,
+    requested_weight: Optional[float] = None,
+) -> tuple[Optional[dict], Optional[str], Optional[str]]:
+    if not variants:
+        return None, None, "inventory"
+
+    try:
+        ranges = [_variant_weight_range(variant) for variant in variants]
+    except (AttributeError, ValueError):
+        return None, None, "inventory"
+    if any(
+        type(variant.get("stock_qty")) is not int or variant["stock_qty"] < 0
+        for variant in variants
+    ):
+        return None, None, "inventory"
+
+    available = [
+        (variant, weight_range)
+        for variant, weight_range in zip(variants, ranges)
+        if variant["stock_qty"] > 0
+    ]
+    if requested_size:
+        size_key = normalize_order_text(requested_size)
+        if size_key in NO_SIZE_LABELS or not size_key:
+            size_key = "__default__"
+        size_matches = [
+            item for item in available if _variant_size_key(item[0]) == size_key
+        ]
+        if not any(_variant_size_key(variant) == size_key for variant in variants):
+            return None, "size", None
+        if not size_matches:
+            return None, None, "unavailable"
+        candidates = size_matches
+    else:
+        candidates = available
+        if not candidates:
+            return None, None, "unavailable"
+
+    size_keys = {_variant_size_key(variant) for variant, _ in candidates}
+    if not requested_size and len(size_keys) > 1:
+        if requested_weight is None or any(weight_range is None for _, weight_range in candidates):
+            return None, "size", None
+        weighted_candidates = [
+            (variant, weight_range)
+            for variant, weight_range in candidates
+            if weight_range is not None
+            and weight_range[0] <= requested_weight <= weight_range[1]
+        ]
+        if not weighted_candidates:
+            return None, None, "weight_unavailable"
+        candidates = weighted_candidates
+        if len({_variant_size_key(variant) for variant, _ in candidates}) > 1:
+            return None, "size", None
+
+    weighted_candidates = [
+        item for item in candidates if item[1] is not None
+    ]
+    if requested_weight is not None and weighted_candidates:
+        if len(weighted_candidates) != len(candidates):
+            return None, None, "inventory"
+        candidates = [
+            (variant, weight_range)
+            for variant, weight_range in candidates
+            if weight_range[0] <= requested_weight <= weight_range[1]
+        ]
+        if not candidates:
+            return None, None, "weight_unavailable"
+        if len(candidates) > 1:
+            return None, None, "inventory"
+
+    if len(candidates) == 1:
+        return candidates[0][0], None, None
+    if candidates and all(weight_range is not None for _, weight_range in candidates):
+        return None, "weight", None
+    return None, None, "inventory"
+
+
+def _mentioned_size_occurrences(text: str, variants: list) -> list[tuple[int, int, str]]:
+    normalized_text = _normalized_order_text_for_matching(text)
+    negative_numbers = {
+        normalize_order_text(match.group().lstrip("+-"))
+        for match in _ORDER_NUMBER.finditer(text)
+        if match.group().startswith("-")
+    }
+    labels = {}
+    for variant in variants:
+        key = _variant_size_key(variant)
+        if key == "__default__":
+            continue
+        label = str(variant.get("size_label") or "").strip()
+        if label:
+            labels.setdefault(key, label)
+
+    occurrences = []
+    for key, label in labels.items():
+        if key.isdigit() and key in negative_numbers:
+            continue
+        for match in re.finditer(rf"(?<!\w){re.escape(key)}(?!\w)", normalized_text):
+            occurrences.append((match.start(), match.end(), label))
+    occurrences.sort(key=lambda occurrence: occurrence[0])
+
+    unique = []
+    seen = set()
+    for start, end, label in occurrences:
+        key = normalize_order_text(label)
+        if key not in seen:
+            unique.append((start, end, label))
+            seen.add(key)
+    return unique
+
+
+def _explicit_quantity(text: str) -> Optional[int]:
+    normalized = normalize_order_text(text)
+    match = re.search(r"(?:عدد|كمية|qty)\s*(\d+)", normalized)
+    if match is None:
+        match = re.search(r"(\d+)\s*(?:قطعة|قطع|حبة|حبات|pieces?)", normalized)
+    if match is None:
+        return None
+    quantity = int(match.group(1))
+    return quantity if 1 <= quantity <= 2147483647 else None
+
+
+def _legacy_weight_value(
+    text: str,
+    requested_size: Optional[str],
+    variants: list,
+    awaiting_detail: Optional[str],
+) -> Optional[float]:
+    try:
+        has_weight_options = any(
+            _variant_weight_range(variant) is not None for variant in variants
+        )
+    except (AttributeError, ValueError):
+        return None
+    if not has_weight_options:
+        return None
+    numbers = _order_numbers(text)
+    if not numbers:
+        return None
+    if awaiting_detail != "weight" and not re.search(
+        r"(?:وزن|وزني|كيلو|كغ)", normalize_order_text(text)
+    ):
+        if not requested_size and len({_variant_size_key(variant) for variant in variants}) > 1:
+            return None
+        if requested_size:
+            size_key = normalize_order_text(requested_size)
+            numbers = [
+                number for number in numbers
+                if normalize_order_text(number) != size_key
+            ]
+    quantity = _explicit_quantity(text)
+    if quantity is not None:
+        numbers = [number for number in numbers if normalize_order_text(number) != str(quantity)]
+    if not numbers:
+        return None
+    try:
+        weight = float(numbers[-1] if requested_size else numbers[0])
+    except ValueError:
+        return None
+    return weight if math.isfinite(weight) and weight > 0 else None
+
+
 def _mentions_multiple_product_sizes(text: str, colors: list) -> bool:
     normalized = normalize_order_text(text)
-    if not any(word in normalized.split() for word in ("مقاس", "مقاسين", "مقاسات")):
+    if not any(word in normalized for word in ("مقاس", "مقاسين", "مقاسات")):
         return False
-    if not re.search(r"(?:^|\s)و(?:\s|[a-z0-9])", normalized):
+    has_size_conjunction = (
+        re.search(r"(?:^|\s)و(?:\s|[a-z0-9])", normalized) is not None
+        or re.search(r"(?:^|\s)و(?=مقاس)", normalized) is not None
+    )
+    if not has_size_conjunction:
         return False
-    words = " " + re.sub(r"(?<!\w)و(?=[a-z0-9])", "", normalized) + " "
-    sizes = {
-        normalize_order_text(str(variant.get("size_label") or ""))
-        for color in colors for variant in color.get("product_variants", [])
-    }
-    return sum(bool(size) and f" {size} " in words for size in sizes) > 1
+    variants = [
+        variant for color in colors
+        for variant in color.get("product_variants", [])
+    ]
+    return len(_mentioned_size_occurrences(text, variants)) > 1
 
 
 def advance_whatsapp_order_details(session: dict, text: str) -> dict:
     session = dict(session)
     session.pop("color_name", None)
-    if _mentions_multiple_product_sizes(text, session.get("product_colors", [])):
-        return {
-            "kind": "reply", "session_mode": "set", "session": session,
-            "text": "تعذر تحليل طلب المقاسات المتعددة حالياً. يرجى التواصل مع التاجر.",
-        }
     if session.get("step") == "name":
         name = text.strip()
         if not name:
@@ -2112,69 +2253,93 @@ def advance_whatsapp_order_details(session: dict, text: str) -> dict:
             "kind": "reply", "session_mode": "set", "session": session,
             "text": "بيانات مخزون المنتج غير مسجلة. يرجى التواصل مع التاجر.",
         }
-    numbers = _order_numbers(text)
-    had_variant = bool(session.get("variant_id"))
-    if not had_variant:
-        if len(colors) != 1:
-            return {"kind": "reply", "session_mode": "clear",
-                    "text": "بيانات مخزون المنتج غير واضحة. يرجى التواصل مع التاجر."}
-        color = colors[0]
-        # Only the first number can identify the size; later numbers are weight.
-        found_number = False
+    if len(colors) != 1 and not session.get("variant_id"):
+        return {
+            "kind": "reply", "session_mode": "clear",
+            "text": "بيانات مخزون المنتج غير واضحة. يرجى التواصل مع التاجر.",
+        }
 
-        def first_number_only(match):
-            nonlocal found_number
-            if found_number:
-                return " "
-            found_number = True
-            return match.group()
-
-        size_text = _ORDER_NUMBER.sub(first_number_only, text)
-        _, variant, missing = find_requested_variant(
-            size_text, [color]
+    variants = colors[0].get("product_variants", []) if colors else []
+    extracted = {}
+    if _mentions_multiple_product_sizes(text, colors):
+        occurrences = _mentioned_size_occurrences(text, variants)
+        if len(occurrences) < 2:
+            return {
+                "kind": "reply", "session_mode": "set", "session": session,
+                "text": "أرسل المقاسات التي تريد حجزها بوضوح.",
+            }
+        normalized_text = _normalized_order_text_for_matching(text)
+        common_quantity = _explicit_quantity(text)
+        per_size_items = []
+        for index, (_, end, label) in enumerate(occurrences):
+            segment_end = occurrences[index + 1][0] if index + 1 < len(occurrences) else len(normalized_text)
+            quantity = _explicit_quantity(normalized_text[end:segment_end])
+            per_size_items.append({"size": label, "quantity": quantity})
+        has_per_size_quantity = any(item["quantity"] is not None for item in per_size_items)
+        has_quantity_per_size_phrase = bool(
+            re.search(r"(?:لكل|كل)\s+(?:مقاس|مقاسا)", normalized_text)
         )
-        if (variant and numbers and numbers[0].startswith("-")
-                and normalize_order_text(str(variant.get("size_label", ""))).isdigit()):
-            variant, missing = None, "size"
-        if missing == "inventory":
-            return {"kind": "reply", "session_mode": "clear",
-                    "text": "لا يوجد مخزون مسجل لهذا المنتج حالياً. يرجى التواصل مع التاجر."}
-        if missing:
-            session["step"] = "details"
-            return {"kind": "reply", "session_mode": "set", "session": session,
-                    "text": "أرسل المقاس أو الوزن المطلوب لإكمال الحجز."}
-        if (variant.get("stock_qty") or 0) < 1:
-            return {"kind": "reply", "session_mode": "clear",
-                    "text": "عذراً، المقاس المطلوب غير متوفر حالياً. أرسل صورة منتج آخر."}
-        session["variant_id"] = variant["id"]
-        session["size_label"] = variant["size_label"]
+        has_total_quantity_phrase = any(
+            phrase in normalized_text.split()
+            for phrase in ("اجمالي", "اجمالا", "مجموع", "بالمجموع")
+        )
+        if (
+            common_quantity is not None
+            and not has_per_size_quantity
+            and not has_quantity_per_size_phrase
+            and has_total_quantity_phrase
+        ):
+            return {
+                "kind": "reply", "session_mode": "set", "session": session,
+                "text": "كم قطعة تريد لكل مقاس؟ اذكر كمية كل مقاس أو قل «لكل مقاس».",
+            }
+        for item in per_size_items:
+            if item["quantity"] is None:
+                item["quantity"] = (
+                    common_quantity if common_quantity is not None else 1
+                )
+        extracted["size_items"] = per_size_items
+    else:
+        size_text = text
+        if not re.search(r"(?:مقاس|قياس)", normalize_order_text(text)):
+            found_number = False
 
-    if session.get("customer_weight_kg") is None:
-        size = normalize_order_text(str(session.get("size_label", "")))
-        has_numeric_size = size not in NO_SIZE_LABELS and size.isdigit()
-        weight_index = 0
-        if has_numeric_size and numbers and normalize_order_text(numbers[0]) == size:
-            if not had_variant or len(numbers) > 1:
-                weight_index = 1
-        if len(numbers) > weight_index:
-            try:
-                weight = float(numbers[weight_index])
-            except ValueError:
-                weight = 0
-            if math.isfinite(weight) and weight > 0:
-                session["customer_weight_kg"] = weight
-        if session.get("customer_weight_kg") is None:
-            session["step"] = "details"
-            return {"kind": "reply", "session_mode": "set", "session": session,
-                    "text": "لإكمال الحجز، أرسل وزنك بالكيلوغرام، مثل: 44."}
+            def first_number_only(match):
+                nonlocal found_number
+                if found_number:
+                    return " "
+                found_number = True
+                return match.group()
 
-    session.pop("product_colors", None)
-    if not session.get("customer_name"):
-        session["step"] = "name"
-        return {"kind": "reply", "session_mode": "set", "session": session,
-                "text": "المنتج متوفر. أرسل اسمك فقط لإكمال الطلب."}
-    session.pop("step", None)
-    return {"kind": "order", "session_mode": "clear", "session": session}
+            size_text = _ORDER_NUMBER.sub(first_number_only, text)
+        occurrences = _mentioned_size_occurrences(size_text, variants)
+        if occurrences and session.get("awaiting_detail") != "weight":
+            extracted["size"] = occurrences[0][2]
+        elif session.get("requested_size"):
+            extracted["size"] = session["requested_size"]
+
+        quantity = _explicit_quantity(text)
+        if quantity is not None:
+            extracted["quantity"] = quantity
+        weight = _legacy_weight_value(
+            text,
+            extracted.get("size") or session.get("requested_size"),
+            variants,
+            session.get("awaiting_detail"),
+        )
+        if weight is None and not variants and session.get("variant_id"):
+            numbers = _order_numbers(text)
+            if numbers:
+                try:
+                    candidate_weight = float(numbers[0])
+                except ValueError:
+                    candidate_weight = 0
+                if math.isfinite(candidate_weight) and candidate_weight > 0:
+                    weight = candidate_weight
+        if weight is not None:
+            extracted["weight_kg"] = weight
+
+    return advance_whatsapp_structured_order(session, extracted)
 
 
 async def start_whatsapp_product_order(
@@ -2510,78 +2675,129 @@ def advance_whatsapp_structured_order(
             "kind": "reply", "session_mode": "set", "session": session,
             "text": "بيانات مخزون المنتج غير واضحة. يرجى التواصل مع التاجر.",
         }
+
+    quantity = extracted.get("quantity")
+    if quantity is not None and (
+        type(quantity) is not int or not 1 <= quantity <= 2147483647
+    ):
+        return {
+            "kind": "reply", "session_mode": "set", "session": session,
+            "text": "أرسل كمية صحيحة من القطع لإكمال الحجز.",
+        }
+
     size_items = extracted.get("size_items") or []
     if size_items:
         if len(size_items) == 1:
-            extracted = {
-                **extracted, "size": size_items[0]["size"],
-                "quantity": (
-                    size_items[0].get("quantity")
-                    if size_items[0].get("quantity") is not None
-                    else extracted.get("quantity")
-                ),
-            }
+            item = size_items[0]
+            extracted = {**extracted, "size": item.get("size")}
+            if item.get("quantity") is not None:
+                extracted["quantity"] = item["quantity"]
             session.pop("requested_items", None)
             session.pop("items", None)
         else:
-            session["requested_items"] = [
-                {
-                    "size": item["size"].strip(),
-                    "quantity": item.get("quantity") or extracted.get("quantity") or 1,
-                }
-                for item in size_items
-            ]
+            requested_items = []
+            seen_sizes = set()
+            for item in size_items:
+                size = item.get("size")
+                item_quantity = item.get("quantity")
+                if (
+                    not isinstance(size, str) or not normalize_order_text(size)
+                    or item_quantity is not None
+                    and (type(item_quantity) is not int or not 1 <= item_quantity <= 2147483647)
+                ):
+                    return {
+                        "kind": "reply", "session_mode": "set", "session": session,
+                        "text": "بيانات المقاسات أو الكميات غير واضحة. أرسلها مرة أخرى.",
+                    }
+                normalized_size = normalize_order_text(size)
+                if normalized_size in seen_sizes:
+                    return {
+                        "kind": "reply", "session_mode": "set", "session": session,
+                        "text": "أرسل كل مقاس مرة واحدة مع الكمية المطلوبة.",
+                    }
+                seen_sizes.add(normalized_size)
+                requested_items.append({
+                    "size": size.strip(),
+                    "quantity": item_quantity if item_quantity is not None
+                    else quantity if quantity is not None else 1,
+                })
+            session["requested_items"] = requested_items
             session.pop("requested_size", None)
             session.pop("variant_id", None)
             session.pop("size_label", None)
             session.pop("items", None)
-            if extracted.get("quantity") is None:
+            if quantity is None:
                 session.pop("quantity", None)
-    if extracted.get("quantity") is not None:
-        session["quantity"] = extracted["quantity"]
+    quantity = extracted.get("quantity")
+    if quantity is not None:
+        session["quantity"] = quantity
         if session.get("requested_items") and not size_items:
             session["requested_items"] = [
-                {**item, "quantity": extracted["quantity"]}
+                {**item, "quantity": quantity}
                 for item in session["requested_items"]
             ]
         if session.get("variant_id") and session.get("product_colors"):
             if session.get("size_label"):
                 session["requested_size"] = session["size_label"]
             session.pop("variant_id", None)
+            session.pop("size_label", None)
     if extracted.get("customer_name"):
         session["customer_name"] = extracted["customer_name"].strip()
     if extracted.get("weight_kg") is not None:
+        weight = extracted["weight_kg"]
+        if (
+            isinstance(weight, bool) or not isinstance(weight, (int, float))
+            or not math.isfinite(weight) or weight <= 0
+        ):
+            return {
+                "kind": "reply", "session_mode": "set", "session": session,
+                "text": "أرسل وزناً صحيحاً بالكيلوغرام لإكمال الحجز.",
+            }
         session["customer_weight_kg"] = extracted["weight_kg"]
+        if session.get("product_colors"):
+            session.pop("variant_id", None)
+            session.pop("size_label", None)
+            session.pop("items", None)
     if extracted.get("size") and len(size_items) <= 1:
         session.pop("requested_items", None)
         session.pop("items", None)
         session["requested_size"] = extracted["size"].strip()
         session.pop("variant_id", None)
         session.pop("size_label", None)
+
+    variants = colors[0].get("product_variants", []) if colors else []
     if session.get("requested_items"):
-        if not colors:
+        if not variants:
             return {"kind": "reply", "session_mode": "set", "session": session,
                     "text": "لتحديث المقاسات، أرسل صورة المنتج مرة أخرى."}
-        color = colors[0]
         order_items = []
         for requested in session["requested_items"]:
-            matches = [
-                variant for variant in color.get("product_variants", [])
-                if normalize_order_text(str(variant.get("size_label", "")))
-                == normalize_order_text(requested["size"])
-            ]
-            if len(matches) != 1:
+            variant, missing, error = _resolve_product_variant(
+                variants,
+                requested["size"],
+                session.get("customer_weight_kg"),
+            )
+            if missing:
+                return _whatsapp_detail_question(session, missing)
+            if error == "unavailable":
                 return {
                     "kind": "reply", "session_mode": "set", "session": session,
-                    "text": f"المقاس {requested['size']} غير محدد في بيانات المنتج. ما المقاسات المطلوبة؟",
+                    "text": (
+                        f"المقاس {requested['size']} غير متوفر حالياً؛ "
+                        f"الكمية المتاحة لا تكفي للكمية المطلوبة {requested['quantity']}."
+                    ),
                 }
-            variant = matches[0]
-            stock = variant.get("stock_qty")
-            if type(stock) is not int or stock < 0:
+            if error == "weight_unavailable":
                 return {
                     "kind": "reply", "session_mode": "set", "session": session,
-                    "text": "بيانات المخزون لأحد المقاسات غير متاحة. يرجى التواصل مع التاجر.",
+                    "text": f"الوزن المذكور لا يطابق خيارات المقاس {requested['size']} المسجلة.",
                 }
+            if error or variant is None:
+                return {
+                    "kind": "reply", "session_mode": "set", "session": session,
+                    "text": "بيانات المخزون أو خيارات المنتج غير واضحة. يرجى التواصل مع التاجر.",
+                }
+            stock = variant["stock_qty"]
             if stock < requested["quantity"]:
                 return {
                     "kind": "reply", "session_mode": "set", "session": session,
@@ -2591,45 +2807,44 @@ def advance_whatsapp_structured_order(
                         "ما المقاسات والكميات التي ترغب بها؟"
                     ),
                 }
-            order_items.append({"variant_id": variant["id"], "quantity": requested["quantity"]})
+            order_items.append({
+                "variant_id": variant["id"], "quantity": requested["quantity"],
+            })
         session["items"] = order_items
     elif not session.get("variant_id"):
-        color = colors[0]
         requested_size = session.get("requested_size")
-        variants = color.get("product_variants", [])
-        if requested_size:
-            normalized = normalize_order_text(requested_size)
-            matches = [
-                variant for variant in variants
-                if normalize_order_text(str(variant.get("size_label", ""))) == normalized
-            ]
-        else:
-            matches = [
-                variant for variant in variants
-                if normalize_order_text(str(variant.get("size_label", ""))) in NO_SIZE_LABELS
-            ]
-        if len(matches) != 1:
-            return _whatsapp_detail_question(session, "size")
-        session["variant_id"] = matches[0]["id"]
-        session["size_label"] = matches[0]["size_label"]
-        quantity = session.get("quantity")
-        stock = matches[0].get("stock_qty")
-        if type(stock) is not int or stock < 0:
-            session.pop("variant_id", None)
+        variant, missing, error = _resolve_product_variant(
+            variants, requested_size, session.get("customer_weight_kg"),
+        )
+        if missing:
+            return _whatsapp_detail_question(session, missing)
+        if error == "weight_unavailable":
             return {
                 "kind": "reply", "session_mode": "set", "session": session,
-                "text": "بيانات المخزون لهذا المقاس غير متاحة. يرجى التواصل مع التاجر.",
+                "text": "الوزن المذكور لا يطابق خيارات المنتج المسجلة.",
             }
-        if stock == 0:
-            session.pop("variant_id", None)
+        if error == "unavailable":
             return {
                 "kind": "reply", "session_mode": "set", "session": session,
-                "text": "هذا المقاس غير متوفر حالياً. هل تريد اختيار مواصفات أخرى؟",
+                "text": "لا يوجد مخزون متاح لهذا المنتج حالياً.",
             }
-        if quantity is not None and stock < quantity:
+        if error or variant is None:
+            return {
+                "kind": "reply", "session_mode": "set", "session": session,
+                "text": "بيانات المخزون أو خيارات المنتج غير واضحة. يرجى التواصل مع التاجر.",
+            }
+        session["variant_id"] = variant["id"]
+        session["size_label"] = variant.get("size_label")
+        requested_quantity = session.get("quantity")
+        stock = variant["stock_qty"]
+        if requested_quantity is not None and stock < requested_quantity:
             session.pop("variant_id", None)
+            session.pop("size_label", None)
             session["awaiting_detail"] = "quantity"
-            question = f"الكمية المسجلة لهذا المقاس هي {stock}، ولا تكفي للكمية المطلوبة {quantity}. كم قطعة تريد؟"
+            question = (
+                f"الكمية المسجلة لهذا المقاس هي {stock}، ولا تكفي للكمية المطلوبة "
+                f"{requested_quantity}. كم قطعة تريد؟"
+            )
             session["last_detail_question"] = question
             return {
                 "kind": "reply", "session_mode": "set", "session": session,
@@ -2637,8 +2852,6 @@ def advance_whatsapp_structured_order(
             }
     if session.get("quantity") is None and not session.get("requested_items"):
         session["quantity"] = 1
-    if session.get("customer_weight_kg") is None:
-        return _whatsapp_detail_question(session, "weight")
     if not session.get("customer_name"):
         return _whatsapp_detail_question(session, "name")
     if not allow_order:
@@ -2791,7 +3004,7 @@ async def process_whatsapp_text(sender: str, session: dict, text: str) -> dict:
             return advance_whatsapp_order_details(session, text)
         return {
             "kind": "reply", "session_mode": "keep",
-            "text": "لبدء الطلب، أرسل صورة المنتج مع المقاس والوزن، مثل: 25 44.",
+            "text": "لبدء الطلب، أرسل صورة المنتج وسأطلب فقط المواصفات اللازمة إن وجدت.",
         }
 
     intent = analysis["intent"]
