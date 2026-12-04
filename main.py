@@ -10,7 +10,7 @@ import secrets
 import unicodedata
 import math
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation
 from urllib.parse import urlparse
 from uuid import UUID, uuid4
 from bidi.algorithm import get_display
@@ -836,7 +836,7 @@ def _qr_image(qr_data: str) -> Image.Image:
         qr.make(fit=True)
     except qrcode.exceptions.DataOverflowError as error:
         raise HTTPException(
-            status_code=400, detail="اسم التاجر ورقم الموديل طويلان جداً للباركود"
+            status_code=400, detail="محتوى الباركود يتجاوز الحد المسموح"
         ) from error
     return qr.make_image(fill_color="black", back_color="white").convert("RGBA")
 
@@ -1008,49 +1008,73 @@ def _parse_boolean_form_value(value, default: bool) -> bool:
     raise HTTPException(status_code=400, detail="قيمة إعداد خصم المخزون غير صالحة")
 
 
-def _parse_optional_weight(value: Any) -> Optional[float]:
-    if value is None or not str(value).strip():
-        return None
-    try:
-        weight_kg = float(value)
-    except (TypeError, ValueError) as error:
-        raise HTTPException(
-            status_code=400,
-            detail="الوزن يجب أن يكون رقماً موجباً بالكيلوغرام أو يُترك فارغاً",
-        ) from error
-    if not math.isfinite(weight_kg) or weight_kg <= 0:
-        raise HTTPException(
-            status_code=400,
-            detail="الوزن يجب أن يكون أكبر من صفر بالكيلوغرام أو يُترك فارغاً",
-        )
-    return weight_kg
-
-
-def _parse_optional_weight_range(
+def _parse_optional_integer_weight_range(
     minimum_value: Any,
     maximum_value: Any,
-) -> tuple[Optional[float], Optional[float]]:
-    minimum = _parse_optional_weight(minimum_value)
-    maximum = _parse_optional_weight(maximum_value)
+) -> tuple[Optional[int], Optional[int]]:
+    if minimum_value is None or not str(minimum_value).strip():
+        minimum = None
+    else:
+        minimum = _parse_integer_weight(minimum_value)
+    if maximum_value is None or not str(maximum_value).strip():
+        maximum = None
+    else:
+        maximum = _parse_integer_weight(maximum_value)
     if (minimum is None) != (maximum is None):
         raise HTTPException(
             status_code=400,
-            detail="يجب إدخال حدّي الوزن معاً أو تركهما فارغين",
+            detail="يجب إدخال حدّي الوزن كعددين صحيحين معاً أو تركهما فارغين",
         )
-    if minimum is not None and maximum is not None:
-        try:
-            stored_minimum = Decimal(str(minimum)).quantize(Decimal("0.001"), rounding=ROUND_HALF_UP)
-            stored_maximum = Decimal(str(maximum)).quantize(Decimal("0.001"), rounding=ROUND_HALF_UP)
-        except InvalidOperation as error:
-            raise HTTPException(status_code=400, detail="قيمة الوزن خارج النطاق المسموح") from error
-        if stored_minimum <= 0 or stored_maximum > Decimal("99999.999"):
-            raise HTTPException(status_code=400, detail="قيمة الوزن خارج النطاق المسموح")
-        if minimum >= maximum or stored_minimum >= stored_maximum:
-            raise HTTPException(
-                status_code=400,
-                detail="الوزن «إلى» يجب أن يكون أكبر من الوزن «من» بعد التقريب إلى ثلاث منازل عشرية",
-            )
+    if minimum is not None and maximum is not None and maximum <= minimum:
+        raise HTTPException(
+            status_code=400,
+            detail="الوزن «إلى» يجب أن يكون عدداً صحيحاً أكبر من الوزن «من»",
+        )
     return minimum, maximum
+
+
+def _parse_integer_weight(value: Any) -> int:
+    try:
+        weight_text = str(value).strip()
+        decimal_weight = Decimal(weight_text)
+    except (InvalidOperation, ValueError, TypeError) as error:
+        raise HTTPException(
+            status_code=400,
+            detail="يجب أن يكون الوزن عدداً صحيحاً موجباً دون كسور عشرية",
+        ) from error
+    if (
+        not decimal_weight.is_finite()
+        or decimal_weight <= 0
+        or decimal_weight != decimal_weight.to_integral_value()
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="وزن المقاس يجب أن يكون عدداً صحيحاً موجباً دون كسور عشرية",
+        )
+    if decimal_weight > 9223372036854775807:
+        raise HTTPException(
+            status_code=400,
+            detail="يجب أن يكون الوزن عدداً صحيحاً موجباً ضمن نطاق int8",
+        )
+    return int(decimal_weight)
+
+
+def _parse_product_price(value: Any, label: str) -> int:
+    try:
+        decimal_price = Decimal(str(value).strip())
+    except (InvalidOperation, ValueError, TypeError) as error:
+        raise HTTPException(
+            status_code=400, detail=f"{label} يجب أن يكون عدداً صحيحاً من 0 إلى 999999999 دون كسور عشرية",
+        ) from error
+    if (
+        not decimal_price.is_finite() or decimal_price < 0
+        or decimal_price > 999999999
+        or decimal_price != decimal_price.to_integral_value()
+    ):
+        raise HTTPException(
+            status_code=400, detail=f"{label} يجب أن يكون عدداً صحيحاً من 0 إلى 999999999 دون كسور عشرية",
+        )
+    return int(decimal_price)
 
 
 def _reject_legacy_weight(value: Any) -> None:
@@ -1105,22 +1129,11 @@ def _product_variants(group: dict, default_stock: int = 0) -> list[dict]:
     seen = set()
     for variant in variants:
         label = str(variant.get("size_label") or "").strip() or "الافتراضي"
-        weight_min, weight_max = _parse_optional_weight_range(
+        weight_min, weight_max = _parse_optional_integer_weight_range(
             variant.get("weight_kg_min"),
             variant.get("weight_kg_max"),
         )
-        stored_min = stored_max = None
-        if weight_min is not None and weight_max is not None:
-            stored_min = Decimal(str(weight_min)).quantize(
-                Decimal("0.001"), rounding=ROUND_HALF_UP
-            )
-            stored_max = Decimal(str(weight_max)).quantize(
-                Decimal("0.001"),
-                rounding=ROUND_HALF_UP,
-            )
-            if stored_max > Decimal("99999.999"):
-                raise HTTPException(status_code=400, detail="قيمة وزن المقاس غير صالحة")
-        identity = ("variant", label, str(stored_min), str(stored_max))
+        identity = ("variant", label, str(weight_min), str(weight_max))
         if identity in seen:
             raise HTTPException(status_code=400, detail="لا يمكن تكرار مقاس المنتج")
         try:
@@ -1136,8 +1149,8 @@ def _product_variants(group: dict, default_stock: int = 0) -> list[dict]:
         normalized.append({
             "size_label": label,
             "stock_qty": quantity,
-            "weight_kg_min": float(stored_min) if stored_min is not None else None,
-            "weight_kg_max": float(stored_max) if stored_max is not None else None,
+            "weight_kg_min": weight_min,
+            "weight_kg_max": weight_max,
         })
     return normalized
 
@@ -1161,27 +1174,15 @@ async def add_product_with_images(
         merchant_name = await run_in_threadpool(_merchant_identity, user_id)
         if not merchant_name:
             raise HTTPException(status_code=400, detail="احفظ اسم التاجر في الإعدادات أولاً")
-        try:
-            retail_price = float(form.get("retail_price"))
-        except (TypeError, ValueError) as error:
-            raise HTTPException(
-                status_code=400,
-                detail="سعر التجزئة يجب أن يكون رقماً غير سالب",
-            ) from error
-        if not math.isfinite(retail_price) or retail_price < 0:
-            raise HTTPException(
-                status_code=400,
-                detail="سعر التجزئة يجب أن يكون رقماً غير سالب",
-            )
-
+        retail_price = _parse_product_price(form.get("retail_price"), "سعر التجزئة")
         wholesale_price = (
-            float(form.get("wholesale_price"))
+            _parse_product_price(form.get("wholesale_price"), "سعر الجملة")
             if form.get("wholesale_price")
             and form.get("wholesale_price") != "null"
             else None
         )
         if "weight_kg_min" in form or "weight_kg_max" in form:
-            weight_kg_min, weight_kg_max = _parse_optional_weight_range(
+            weight_kg_min, weight_kg_max = _parse_optional_integer_weight_range(
                 form.get("weight_kg_min"),
                 form.get("weight_kg_max"),
             )
@@ -2090,19 +2091,19 @@ def _variant_size_key(variant: dict) -> str:
     return "__default__" if size in NO_SIZE_LABELS or not size else size
 
 
-def _variant_weight_range(variant: dict) -> Optional[tuple[float, float]]:
+def _variant_weight_range(variant: dict) -> Optional[tuple[Decimal, Decimal]]:
     minimum = variant.get("weight_kg_min")
     maximum = variant.get("weight_kg_max")
     if minimum is None and maximum is None:
         return None
     try:
-        minimum_value = float(minimum)
-        maximum_value = float(maximum)
-    except (TypeError, ValueError) as error:
+        minimum_value = Decimal(str(minimum))
+        maximum_value = Decimal(str(maximum))
+    except (InvalidOperation, TypeError, ValueError) as error:
         raise ValueError("Invalid variant weight range") from error
     if (
-        not math.isfinite(minimum_value)
-        or not math.isfinite(maximum_value)
+        not minimum_value.is_finite()
+        or not maximum_value.is_finite()
         or minimum_value <= 0
         or maximum_value <= minimum_value
     ):
@@ -2131,6 +2132,14 @@ def _resolve_product_variant(
         for variant in variants
     ):
         return None, None, "inventory"
+    requested_weight_value = None
+    if requested_weight is not None:
+        try:
+            requested_weight_value = Decimal(str(requested_weight))
+        except (InvalidOperation, TypeError, ValueError):
+            return None, None, "weight_unavailable"
+        if not requested_weight_value.is_finite() or requested_weight_value <= 0:
+            return None, None, "weight_unavailable"
 
     available = [
         (variant, weight_range)
@@ -2156,13 +2165,13 @@ def _resolve_product_variant(
 
     size_keys = {_variant_size_key(variant) for variant, _ in candidates}
     if not requested_size and len(size_keys) > 1:
-        if requested_weight is None or any(weight_range is None for _, weight_range in candidates):
+        if requested_weight_value is None or any(weight_range is None for _, weight_range in candidates):
             return None, "size", None
         weighted_candidates = [
             (variant, weight_range)
             for variant, weight_range in candidates
             if weight_range is not None
-            and weight_range[0] <= requested_weight <= weight_range[1]
+            and weight_range[0] <= requested_weight_value <= weight_range[1]
         ]
         if not weighted_candidates:
             return None, None, "weight_unavailable"
@@ -2173,13 +2182,13 @@ def _resolve_product_variant(
     weighted_candidates = [
         item for item in candidates if item[1] is not None
     ]
-    if requested_weight is not None and weighted_candidates:
+    if requested_weight_value is not None and weighted_candidates:
         if len(weighted_candidates) != len(candidates):
             return None, None, "inventory"
         candidates = [
             (variant, weight_range)
             for variant, weight_range in candidates
-            if weight_range[0] <= requested_weight <= weight_range[1]
+            if weight_range[0] <= requested_weight_value <= weight_range[1]
         ]
         if not candidates:
             return None, None, "weight_unavailable"
@@ -5469,22 +5478,10 @@ async def update_product(
         colors_json = form.get("colors_json", "[]")
         deleted_image_ids_json = form.get("deleted_image_ids", "[]")
 
-        # 1. التحقق من أن الأسعار أرقام صحيحة وليست سالبة
-        try:
-            retail_price = float(retail_price_str)
-            if retail_price < 0:
-                raise ValueError
-        except Exception:
-            raise HTTPException(status_code=400, detail="سعر التجزئة يجب أن يكون رقماً صحيحاً وغير سالب")
-
+        retail_price = _parse_product_price(retail_price_str, "سعر التجزئة")
         wholesale_price = None
         if wholesale_price_str and wholesale_price_str != "null" and wholesale_price_str.strip() != "":
-            try:
-                wholesale_price = float(wholesale_price_str)
-                if wholesale_price < 0:
-                    raise ValueError
-            except Exception:
-                raise HTTPException(status_code=400, detail="سعر الجملة يجب أن يكون رقماً غير سالب")
+            wholesale_price = _parse_product_price(wholesale_price_str, "سعر الجملة")
 
         # 2. جلب بيانات المنتج الحالية للتأكد من الملكية ومعرفة هل تغير رقم الموديل؟
         current_prod_res = await _execute_db_query(
@@ -5507,7 +5504,7 @@ async def update_product(
         old_model_number = current_prod_res.data[0]["model_number"]
         current_product = current_prod_res.data[0]
         if has_weight_range:
-            weight_kg_min, weight_kg_max = _parse_optional_weight_range(
+            weight_kg_min, weight_kg_max = _parse_optional_integer_weight_range(
                 form.get("weight_kg_min"),
                 form.get("weight_kg_max"),
             )
