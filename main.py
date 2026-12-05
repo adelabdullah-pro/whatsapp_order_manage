@@ -877,10 +877,20 @@ def _validate_qr_image_sync(image_bytes: bytes, qr_data: str) -> None:
         )
 
 
-def _draw_model_number(image: Image.Image, model_number: Optional[str]) -> None:
+MODEL_NUMBER_FONT_SIZES = (16, 20, 24, 28, 32, 36)
+DEFAULT_MODEL_NUMBER_FONT_SIZE = 24
+
+
+def _draw_model_number(
+    image: Image.Image,
+    model_number: Optional[str],
+    font_size: int = DEFAULT_MODEL_NUMBER_FONT_SIZE,
+) -> None:
     text = str(model_number or "").strip()
     if not text:
         return
+    if font_size not in MODEL_NUMBER_FONT_SIZES:
+        raise ValueError("Unsupported model number font size")
 
     font_path = os.path.join(
         os.path.dirname(__file__),
@@ -888,7 +898,7 @@ def _draw_model_number(image: Image.Image, model_number: Optional[str]) -> None:
         "fonts",
         "Cairo-Bold.ttf",
     )
-    font = ImageFont.truetype(font_path, 16)
+    font = ImageFont.truetype(font_path, font_size)
     draw = ImageDraw.Draw(image)
     margin = 15
     text_position = (margin, margin)
@@ -914,10 +924,11 @@ def _apply_qr_overlay_sync(
     image_bytes: bytes,
     qr_data: str,
     model_number: Optional[str] = None,
+    model_number_font_size: int = DEFAULT_MODEL_NUMBER_FONT_SIZE,
 ) -> bytes:
     base_image = Image.open(io.BytesIO(image_bytes)).convert("RGBA")
     base_w, base_h = base_image.size
-    _draw_model_number(base_image, model_number)
+    _draw_model_number(base_image, model_number, model_number_font_size)
     qr_img = _qr_image_for_size(qr_data, base_image.size)
     final_height = base_h + qr_img.height
     composed_image = Image.new("RGBA", (base_w, final_height), "white")
@@ -945,12 +956,14 @@ async def apply_qr_overlay(
     image_bytes: bytes,
     qr_data: str,
     model_number: Optional[str] = None,
+    model_number_font_size: int = DEFAULT_MODEL_NUMBER_FONT_SIZE,
 ) -> bytes:
     return await run_in_threadpool(
         _apply_qr_overlay_sync,
         image_bytes,
         qr_data,
         model_number,
+        model_number_font_size,
     )
 
 
@@ -1271,6 +1284,7 @@ async def add_product_with_images(
             )
         qr_code_value = _product_qr_value(product_id)
         await _check_uploaded_qr_images(form, len(colors_data), qr_code_value)
+        model_number_font_size = await _store_model_number_font_size(user_id)
 
         prod_data = {
             "id": product_id,
@@ -1311,6 +1325,7 @@ async def add_product_with_images(
                     image_bytes,
                     qr_code_value,
                     model_number,
+                    model_number_font_size,
                 )
 
                 file_name = (
@@ -1372,6 +1387,7 @@ async def add_product_with_images(
                             image_bytes,
                             qr_code_value,
                             model_number,
+                            model_number_font_size,
                         )
 
                         file_name = (
@@ -4803,6 +4819,25 @@ class StoreSettingsSchema(BaseModel):
     card_density: Optional[
         Literal["normal", "compact", "extra_compact", "ultra_compact"]
     ] = None
+    model_number_font_size: Optional[Literal[16, 20, 24, 28, 32, 36]] = None
+
+
+async def _store_model_number_font_size(owner_id: str) -> int:
+    result = await _execute_db_query(
+        supabase_admin.table("store_settings")
+        .select("model_number_font_size")
+        .eq("owner_id", owner_id)
+        .limit(1)
+    )
+    if not result.data:
+        return DEFAULT_MODEL_NUMBER_FONT_SIZE
+    font_size = result.data[0].get(
+        "model_number_font_size",
+        DEFAULT_MODEL_NUMBER_FONT_SIZE,
+    )
+    if type(font_size) is not int or font_size not in MODEL_NUMBER_FONT_SIZES:
+        raise RuntimeError("Invalid stored model number font size")
+    return font_size
 
 
 class StoreMemberCreateSchema(BaseModel):
@@ -5142,6 +5177,7 @@ def get_store_settings(
                 "currency": "ر.ي (يمني)",
                 "low_stock_threshold": 3,
                 "card_density": "normal",
+                "model_number_font_size": DEFAULT_MODEL_NUMBER_FONT_SIZE,
             }
             return {"status": "success", "data": default_settings}
             
@@ -5167,6 +5203,8 @@ def save_store_settings(
         }
         if settings.card_density is not None:
             payload["card_density"] = settings.card_density
+        if settings.model_number_font_size is not None:
+            payload["model_number_font_size"] = settings.model_number_font_size
         
         # استخدام upsert المباشر لتحديث السجل أو إدخاله إذا لم يكن موجوداً
         res = (
@@ -5592,6 +5630,12 @@ async def update_product(
         deleted_image_ids = json.loads(deleted_image_ids_json)
         qr_code_value = _product_qr_value(product_id)
         await _check_uploaded_qr_images(form, len(colors_data), qr_code_value)
+        new_images = list(form.getlist("general_images"))
+        for index in range(len(colors_data)):
+            new_images.extend(form.getlist(f"color_images_{index}"))
+        model_number_font_size = DEFAULT_MODEL_NUMBER_FONT_SIZE
+        if any(hasattr(image, "filename") and image.filename for image in new_images):
+            model_number_font_size = await _store_model_number_font_size(user_id)
 
         sold_items_res = await _execute_db_query(
             supabase_admin.table("order_items")
@@ -5734,6 +5778,7 @@ async def update_product(
                         image_bytes,
                         qr_code_value,
                         model_number,
+                        model_number_font_size,
                     )
                     file_name = f"col_{os.urandom(4).hex()}_{os.path.basename(img.filename)}"
                     file_path = f"products/{product_id}/colors/{color_id}/{file_name}"
@@ -5763,6 +5808,7 @@ async def update_product(
                     image_bytes,
                     qr_code_value,
                     model_number,
+                    model_number_font_size,
                 )
                 file_name = f"gen_{os.urandom(4).hex()}_{os.path.basename(img.filename)}"
                 file_path = f"products/{product_id}/general/{file_name}"
