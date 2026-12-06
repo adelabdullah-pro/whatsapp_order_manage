@@ -1097,6 +1097,98 @@ def _parse_optional_integer_weight_range(
     return minimum, maximum
 
 
+def _parse_optional_age_range(
+    minimum_value: Any,
+    maximum_value: Any,
+) -> tuple[Optional[int], Optional[int]]:
+    def parse_months(value: Any) -> Optional[int]:
+        if value is None or not str(value).strip():
+            return None
+        text = str(value).strip()
+        if not re.fullmatch(r"\d+", text):
+            raise HTTPException(
+                status_code=400,
+                detail="العمر يجب أن يكون عدداً صحيحاً موجباً بالأشهر",
+            )
+        months = int(text)
+        if months < 1 or months > 2147483647:
+            raise HTTPException(
+                status_code=400,
+                detail="العمر يجب أن يكون أكبر من صفر وضمن النطاق المسموح",
+            )
+        return months
+
+    minimum = parse_months(minimum_value)
+    maximum = parse_months(maximum_value)
+    if (minimum is None) != (maximum is None):
+        raise HTTPException(
+            status_code=400,
+            detail="يجب إدخال حدّي العمر معاً أو تركهما فارغين",
+        )
+    if minimum is not None and maximum is not None and maximum <= minimum:
+        raise HTTPException(
+            status_code=400,
+            detail="العمر «إلى» يجب أن يكون أكبر من العمر «من»",
+        )
+    return minimum, maximum
+
+
+_PRODUCT_TYPE_IDS = {"women": 1, "children": 2}
+
+
+def _parse_product_type(value: Any, default: str = "women") -> str:
+    product_type = str(value or default).strip().lower()
+    if product_type not in _PRODUCT_TYPE_IDS:
+        raise HTTPException(status_code=400, detail="نوع المنتج غير صالح")
+    return product_type
+
+
+def _has_form_value(value: Any) -> bool:
+    return value is not None and bool(str(value).strip())
+
+
+def _parse_product_measurements(
+    form: Any,
+    product_type: str,
+    current: Optional[dict] = None,
+) -> tuple[Optional[int], Optional[int], Optional[int], Optional[int]]:
+    current = current or {}
+    weight_values = (form.get("weight_kg_min"), form.get("weight_kg_max"))
+    age_values = (form.get("age_min_months"), form.get("age_max_months"))
+    has_weight = any(_has_form_value(value) for value in weight_values)
+    has_age = any(_has_form_value(value) for value in age_values)
+
+    if product_type == "women":
+        if has_age:
+            raise HTTPException(
+                status_code=400,
+                detail="لا يمكن إدخال العمر للمنتجات النسائية",
+            )
+        if "weight_kg" in form:
+            _reject_legacy_weight(form.get("weight_kg"))
+        if "weight_kg_min" in form or "weight_kg_max" in form:
+            weight_min, weight_max = _parse_optional_integer_weight_range(*weight_values)
+        elif "weight_kg" in form:
+            _reject_legacy_weight(form.get("weight_kg"))
+            weight_min = weight_max = None
+        else:
+            weight_min = current.get("weight_kg_min")
+            weight_max = current.get("weight_kg_max")
+        return weight_min, weight_max, None, None
+
+    if has_weight or _has_form_value(form.get("weight_kg")):
+        raise HTTPException(
+            status_code=400,
+            detail="لا يمكن إدخال الوزن لمنتجات الأطفال",
+        )
+    if "age_min_months" in form or "age_max_months" in form:
+        age_min, age_max = _parse_optional_age_range(*age_values)
+    else:
+        age_min = current.get("age_min_months")
+        age_max = current.get("age_max_months")
+    return None, None, age_min, age_max
+
+
 def _parse_integer_weight(value: Any) -> int:
     try:
         weight_text = str(value).strip()
@@ -1183,7 +1275,11 @@ def _parse_product_inventory_groups(value: str) -> list[dict]:
     return groups
 
 
-def _product_variants(group: dict, default_stock: int = 0) -> list[dict]:
+def _product_variants(
+    group: dict,
+    default_stock: int = 0,
+    product_type: str = "women",
+) -> list[dict]:
     variants = group.get("variants", [])
     if not isinstance(variants, list) or not all(isinstance(item, dict) for item in variants):
         raise HTTPException(status_code=400, detail="بيانات مقاسات المنتج غير صالحة")
@@ -1193,11 +1289,36 @@ def _product_variants(group: dict, default_stock: int = 0) -> list[dict]:
     seen = set()
     for variant in variants:
         label = str(variant.get("size_label") or "").strip() or "الافتراضي"
-        weight_min, weight_max = _parse_optional_integer_weight_range(
-            variant.get("weight_kg_min"),
-            variant.get("weight_kg_max"),
+        if product_type == "women":
+            if _has_form_value(variant.get("age_min_months")) or _has_form_value(
+                variant.get("age_max_months")
+            ):
+                raise HTTPException(
+                    status_code=400,
+                    detail="لا يمكن إدخال العمر للمنتجات النسائية",
+                )
+            weight_min, weight_max = _parse_optional_integer_weight_range(
+                variant.get("weight_kg_min"),
+                variant.get("weight_kg_max"),
+            )
+            age_min = age_max = None
+        else:
+            if _has_form_value(variant.get("weight_kg_min")) or _has_form_value(
+                variant.get("weight_kg_max")
+            ):
+                raise HTTPException(
+                    status_code=400,
+                    detail="لا يمكن إدخال الوزن لمنتجات الأطفال",
+                )
+            weight_min = weight_max = None
+            age_min, age_max = _parse_optional_age_range(
+                variant.get("age_min_months"),
+                variant.get("age_max_months"),
+            )
+        identity = (
+            "variant", label, str(weight_min), str(weight_max),
+            str(age_min), str(age_max),
         )
-        identity = ("variant", label, str(weight_min), str(weight_max))
         if identity in seen:
             raise HTTPException(status_code=400, detail="لا يمكن تكرار مقاس المنتج")
         try:
@@ -1215,6 +1336,8 @@ def _product_variants(group: dict, default_stock: int = 0) -> list[dict]:
             "stock_qty": quantity,
             "weight_kg_min": weight_min,
             "weight_kg_max": weight_max,
+            "age_min_months": age_min,
+            "age_max_months": age_max,
         })
     return normalized
 
@@ -1245,15 +1368,13 @@ async def add_product_with_images(
             and form.get("wholesale_price") != "null"
             else None
         )
-        if "weight_kg_min" in form or "weight_kg_max" in form:
-            weight_kg_min, weight_kg_max = _parse_optional_integer_weight_range(
-                form.get("weight_kg_min"),
-                form.get("weight_kg_max"),
-            )
-        else:
-            _reject_legacy_weight(form.get("weight_kg"))
-            weight_kg_min = None
-            weight_kg_max = None
+        product_type = _parse_product_type(form.get("product_type"))
+        (
+            weight_kg_min,
+            weight_kg_max,
+            age_min_months,
+            age_max_months,
+        ) = _parse_product_measurements(form, product_type)
 
         product_status = form.get("status", "draft")
         description = form.get("description")
@@ -1265,7 +1386,11 @@ async def add_product_with_images(
 
         colors_data = _parse_product_inventory_groups(colors_json)
         product_variants = (
-            _product_variants(colors_data[0], colors_data[0].get("stock_qty", 0))
+            _product_variants(
+                colors_data[0],
+                colors_data[0].get("stock_qty", 0),
+                product_type,
+            )
             if colors_data else []
         )
         general_images = form.getlist("general_images")
@@ -1296,6 +1421,9 @@ async def add_product_with_images(
             "wholesale_price": wholesale_price,
             "weight_kg_min": weight_kg_min,
             "weight_kg_max": weight_kg_max,
+            "age_min_months": age_min_months,
+            "age_max_months": age_max_months,
+            "product_type_id": _PRODUCT_TYPE_IDS[product_type],
             "status": product_status,
             "manual_stock_deduction": manual_stock_deduction,
         }
@@ -1687,7 +1815,7 @@ async def _legacy_receive_whatsapp_message(request: Request):
 
                     product = await _find_product_from_qr(
                         barcode_value,
-                        "*, product_colors(id, color_name, product_variants(id, size_label, stock_qty, weight_kg_min, weight_kg_max))",
+                        "*, product_colors(id, color_name, product_variants(id, size_label, stock_qty, weight_kg_min, weight_kg_max, age_min_months, age_max_months))",
                     )
 
                     if not product:
@@ -1730,6 +1858,7 @@ async def _legacy_receive_whatsapp_message(request: Request):
 
                     session_data = {
                         "product_id": product["id"],
+                        "product_type_id": product.get("product_type_id", 1),
                         "product_name": product["name"],
                         "model_number": product["model_number"],
                         "retail_price": product["retail_price"],
@@ -2097,6 +2226,14 @@ def normalize_order_text(text: str) -> str:
     )
 
 
+def _session_uses_child_age(session: dict) -> bool:
+    return (
+        session.get("product_type_code") == "children"
+        or session.get("product_type") == "children"
+        or str(session.get("product_type_id") or "") == "2"
+    )
+
+
 NO_SIZE_LABELS = {
     "افتراضي",
     "بدون مقاس",
@@ -2192,6 +2329,21 @@ def _variant_weight_range(variant: dict) -> Optional[tuple[Decimal, Decimal]]:
     return minimum_value, maximum_value
 
 
+def _variant_age_range(variant: dict) -> Optional[tuple[int, int]]:
+    minimum = variant.get("age_min_months")
+    maximum = variant.get("age_max_months")
+    if minimum is None and maximum is None:
+        return None
+    try:
+        minimum_value = int(minimum)
+        maximum_value = int(maximum)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise ValueError("Invalid variant age range") from error
+    if minimum_value <= 0 or maximum_value <= minimum_value:
+        raise ValueError("Invalid variant age range")
+    return minimum_value, maximum_value
+
+
 def _normalized_order_text_for_matching(text: str) -> str:
     return re.sub(r"(?<!\w)و(?=\w)", "", normalize_order_text(text))
 
@@ -2200,12 +2352,21 @@ def _resolve_product_variant(
     variants: list,
     requested_size: Optional[str] = None,
     requested_weight: Optional[float] = None,
+    requested_age_months: Optional[int] = None,
+    measurement_type: str = "weight",
 ) -> tuple[Optional[dict], Optional[str], Optional[str]]:
     if not variants:
         return None, None, "inventory"
 
+    if measurement_type not in {"weight", "age"}:
+        return None, None, "inventory"
     try:
-        ranges = [_variant_weight_range(variant) for variant in variants]
+        ranges = [
+            _variant_age_range(variant)
+            if measurement_type == "age"
+            else _variant_weight_range(variant)
+            for variant in variants
+        ]
     except (AttributeError, ValueError):
         return None, None, "inventory"
     if any(
@@ -2213,14 +2374,26 @@ def _resolve_product_variant(
         for variant in variants
     ):
         return None, None, "inventory"
-    requested_weight_value = None
-    if requested_weight is not None:
+    requested_value = (
+        requested_age_months
+        if measurement_type == "age"
+        else requested_weight
+    )
+    requested_measurement_value = None
+    if requested_value is not None:
+        if measurement_type == "age" and (
+            isinstance(requested_value, bool) or type(requested_value) is not int
+        ):
+            return None, None, "age_unavailable"
         try:
-            requested_weight_value = Decimal(str(requested_weight))
+            requested_measurement_value = Decimal(str(requested_value))
         except (InvalidOperation, TypeError, ValueError):
-            return None, None, "weight_unavailable"
-        if not requested_weight_value.is_finite() or requested_weight_value <= 0:
-            return None, None, "weight_unavailable"
+            return None, None, f"{measurement_type}_unavailable"
+        if (
+            not requested_measurement_value.is_finite()
+            or requested_measurement_value <= 0
+        ):
+            return None, None, f"{measurement_type}_unavailable"
 
     available = [
         (variant, weight_range)
@@ -2246,40 +2419,42 @@ def _resolve_product_variant(
 
     size_keys = {_variant_size_key(variant) for variant, _ in candidates}
     if not requested_size and len(size_keys) > 1:
-        if requested_weight_value is None or any(weight_range is None for _, weight_range in candidates):
+        if requested_measurement_value is None or any(
+            weight_range is None for _, weight_range in candidates
+        ):
             return None, "size", None
-        weighted_candidates = [
+        measured_candidates = [
             (variant, weight_range)
             for variant, weight_range in candidates
-            if weight_range is not None
-            and weight_range[0] <= requested_weight_value <= weight_range[1]
+            if weight_range is not None and
+            weight_range[0] <= requested_measurement_value <= weight_range[1]
         ]
-        if not weighted_candidates:
-            return None, None, "weight_unavailable"
-        candidates = weighted_candidates
+        if not measured_candidates:
+            return None, None, f"{measurement_type}_unavailable"
+        candidates = measured_candidates
         if len({_variant_size_key(variant) for variant, _ in candidates}) > 1:
             return None, "size", None
 
-    weighted_candidates = [
+    measured_candidates = [
         item for item in candidates if item[1] is not None
     ]
-    if requested_weight_value is not None and weighted_candidates:
-        if len(weighted_candidates) != len(candidates):
+    if requested_measurement_value is not None and measured_candidates:
+        if len(measured_candidates) != len(candidates):
             return None, None, "inventory"
         candidates = [
             (variant, weight_range)
             for variant, weight_range in candidates
-            if weight_range[0] <= requested_weight_value <= weight_range[1]
+            if weight_range[0] <= requested_measurement_value <= weight_range[1]
         ]
         if not candidates:
-            return None, None, "weight_unavailable"
+            return None, None, f"{measurement_type}_unavailable"
         if len(candidates) > 1:
             return None, None, "inventory"
 
     if len(candidates) == 1:
         return candidates[0][0], None, None
     if candidates and all(weight_range is not None for _, weight_range in candidates):
-        return None, "weight", None
+        return None, measurement_type, None
     return None, None, "inventory"
 
 
@@ -2368,6 +2543,72 @@ def _legacy_weight_value(
     return weight if math.isfinite(weight) and weight > 0 else None
 
 
+def _legacy_age_months_value(
+    text: str,
+    variants: list,
+    awaiting_detail: Optional[str],
+) -> Optional[int]:
+    try:
+        has_age_options = any(
+            _variant_age_range(variant) is not None for variant in variants
+        )
+    except (AttributeError, ValueError):
+        return None
+    if not has_age_options:
+        return None
+
+    normalized = normalize_order_text(text)
+    year_unit = r"(?:سنة|سنه|سنين|سنوات|عام|اعوام|سنتين|سنتان|عامين|عامان)"
+    month_unit = r"(?:شهر|شهور|اشهر|شهرين)"
+    year_match = re.search(rf"(\d+)\s*{year_unit}\b", normalized)
+    month_match = re.search(rf"(\d+)\s*{month_unit}\b", normalized)
+    has_year_unit = re.search(rf"\b{year_unit}\b", normalized) is not None
+    has_month_unit = re.search(rf"\b{month_unit}\b", normalized) is not None
+    has_half_year = re.search(
+        r"\b(?:سنة|سنه|عام)\s+و?(?:نصف|نص)\b",
+        normalized,
+    ) is not None
+
+    if awaiting_detail != "age" and not (
+        has_year_unit or has_month_unit or has_half_year
+    ):
+        return None
+
+    years = int(year_match.group(1)) if year_match else 0
+    months = int(month_match.group(1)) if month_match else 0
+    if not year_match and has_year_unit:
+        if re.search(r"\b(?:سنتين|سنتان|عامين|عامان)\b", normalized):
+            years = 2
+        elif re.search(r"\b(?:سنة|سنه|عام)\b", normalized):
+            years = 1
+    if not month_match and re.search(r"\bشهرين\b", normalized):
+        months = 2
+    if has_half_year:
+        if years == 0:
+            years = 1
+        months += 6
+
+    total_months = years * 12 + months
+    return total_months if 1 <= total_months <= 2147483647 else None
+
+
+def _without_age_expression(text: str) -> str:
+    normalized = normalize_order_text(text)
+    normalized = re.sub(
+        r"\d+\s*(?:سنة|سنه|سنين|سنوات|عام|اعوام|سنتين|سنتان|عامين|عامان|"
+        r"شهر|شهور|اشهر|شهرين)\b",
+        " ",
+        normalized,
+    )
+    normalized = re.sub(
+        r"\b(?:سنة|سنه|عام)\s+و?(?:نصف|نص)\b|"
+        r"\b(?:سنتين|سنتان|عامين|عامان)\b",
+        " ",
+        normalized,
+    )
+    return normalized
+
+
 def _mentions_multiple_product_sizes(text: str, colors: list) -> bool:
     normalized = normalize_order_text(text)
     if not any(word in normalized for word in ("مقاس", "مقاسين", "مقاسات")):
@@ -2450,8 +2691,10 @@ def advance_whatsapp_order_details(session: dict, text: str) -> dict:
                 )
         extracted["size_items"] = per_size_items
     else:
-        size_text = text
-        if not re.search(r"(?:مقاس|قياس)", normalize_order_text(text)):
+        is_child_product = _session_uses_child_age(session)
+        awaiting_detail = session.get("awaiting_detail")
+        size_text = _without_age_expression(text) if is_child_product else text
+        if not re.search(r"(?:مقاس|قياس)", normalize_order_text(size_text)):
             found_number = False
 
             def first_number_only(match):
@@ -2461,9 +2704,9 @@ def advance_whatsapp_order_details(session: dict, text: str) -> dict:
                 found_number = True
                 return match.group()
 
-            size_text = _ORDER_NUMBER.sub(first_number_only, text)
+            size_text = _ORDER_NUMBER.sub(first_number_only, size_text)
         occurrences = _mentioned_size_occurrences(size_text, variants)
-        if occurrences and session.get("awaiting_detail") != "weight":
+        if occurrences and awaiting_detail not in {"weight", "age"}:
             extracted["size"] = occurrences[0][2]
         elif session.get("requested_size"):
             extracted["size"] = session["requested_size"]
@@ -2471,23 +2714,28 @@ def advance_whatsapp_order_details(session: dict, text: str) -> dict:
         quantity = _explicit_quantity(text)
         if quantity is not None:
             extracted["quantity"] = quantity
-        weight = _legacy_weight_value(
-            text,
-            extracted.get("size") or session.get("requested_size"),
-            variants,
-            session.get("awaiting_detail"),
-        )
-        if weight is None and not variants and session.get("variant_id"):
-            numbers = _order_numbers(text)
-            if numbers:
-                try:
-                    candidate_weight = float(numbers[0])
-                except ValueError:
-                    candidate_weight = 0
-                if math.isfinite(candidate_weight) and candidate_weight > 0:
-                    weight = candidate_weight
-        if weight is not None:
-            extracted["weight_kg"] = weight
+        if is_child_product:
+            age_months = _legacy_age_months_value(text, variants, awaiting_detail)
+            if age_months is not None:
+                extracted["customer_age_months"] = age_months
+        else:
+            weight = _legacy_weight_value(
+                text,
+                extracted.get("size") or session.get("requested_size"),
+                variants,
+                awaiting_detail,
+            )
+            if weight is None and not variants and session.get("variant_id"):
+                numbers = _order_numbers(text)
+                if numbers:
+                    try:
+                        candidate_weight = float(numbers[0])
+                    except ValueError:
+                        candidate_weight = 0
+                    if math.isfinite(candidate_weight) and candidate_weight > 0:
+                        weight = candidate_weight
+            if weight is not None:
+                extracted["weight_kg"] = weight
 
     return advance_whatsapp_structured_order(session, extracted)
 
@@ -2498,7 +2746,7 @@ async def start_whatsapp_product_order(
 ) -> dict:
     product = await _find_product_from_qr(
         barcode,
-        "id, owner_id, model_number, name, retail_price, manual_stock_deduction, product_variants(id, size_label, stock_qty, weight_kg_min, weight_kg_max)",
+        "id, owner_id, product_type_id, model_number, name, retail_price, manual_stock_deduction, product_variants(id, size_label, stock_qty, weight_kg_min, weight_kg_max, age_min_months, age_max_months)",
     )
     if not product:
         return {"kind": "reply", "session_mode": "keep",
@@ -2510,6 +2758,7 @@ async def start_whatsapp_product_order(
     )
     session = {
         "owner_id": product["owner_id"], "product_id": product["id"],
+        "product_type_id": product.get("product_type_id", 1),
         "product_name": product["name"], "model_number": product["model_number"],
         "retail_price": product["retail_price"],
         "manual_stock_deduction": product.get("manual_stock_deduction", False),
@@ -2789,6 +3038,12 @@ def _whatsapp_detail_question(session: dict, field: str, explanation: bool = Fal
             "أقصد وزنك بالكيلوغرام لتسجيله مع طلبك. كم وزنك؟"
             if explanation else "ما وزنك بالكيلوغرام لإكمال الحجز؟"
         )
+    elif field == "age":
+        text = (
+            "أقصد عمر الطفل. أرسله بوحدة واضحة مثل «سنة ونصف» أو «4 أشهر»."
+            if explanation
+            else "كم عمر الطفل؟ أرسل العمر بوحدة واضحة، مثل «سنة ونصف» أو «4 أشهر»."
+        )
     elif field == "name":
         session["step"] = "name"
         text = "أقصد الاسم الذي تريد تسجيل الحجز به. ما اسمك؟" if explanation else "ما اسمك لإكمال الحجز؟"
@@ -2802,6 +3057,8 @@ def advance_whatsapp_structured_order(
     session: dict, extracted: dict, *, allow_order: bool = True,
 ) -> dict:
     session = dict(session)
+    is_child_product = _session_uses_child_age(session)
+    measurement_type = "age" if is_child_product else "weight"
     session.pop("color_name", None)
     colors = session.get("product_colors", [])
     if not colors and not session.get("variant_id"):
@@ -2889,7 +3146,7 @@ def advance_whatsapp_structured_order(
             session.pop("size_label", None)
     if extracted.get("customer_name"):
         session["customer_name"] = extracted["customer_name"].strip()
-    if extracted.get("weight_kg") is not None:
+    if not is_child_product and extracted.get("weight_kg") is not None:
         weight = extracted["weight_kg"]
         if (
             isinstance(weight, bool) or not isinstance(weight, (int, float))
@@ -2900,6 +3157,20 @@ def advance_whatsapp_structured_order(
                 "text": "أرسل وزناً صحيحاً بالكيلوغرام لإكمال الحجز.",
             }
         session["customer_weight_kg"] = extracted["weight_kg"]
+        session.pop("customer_age_months", None)
+        if session.get("product_colors"):
+            session.pop("variant_id", None)
+            session.pop("size_label", None)
+            session.pop("items", None)
+    if is_child_product and extracted.get("customer_age_months") is not None:
+        age_months = extracted["customer_age_months"]
+        if type(age_months) is not int or age_months <= 0:
+            return {
+                "kind": "reply", "session_mode": "set", "session": session,
+                "text": "أرسل عمراً صحيحاً أكبر من صفر وبوحدة الأشهر أو السنوات.",
+            }
+        session["customer_age_months"] = age_months
+        session.pop("customer_weight_kg", None)
         if session.get("product_colors"):
             session.pop("variant_id", None)
             session.pop("size_label", None)
@@ -2921,7 +3192,11 @@ def advance_whatsapp_structured_order(
             variant, missing, error = _resolve_product_variant(
                 variants,
                 requested["size"],
-                session.get("customer_weight_kg"),
+                session.get("customer_weight_kg") if not is_child_product else None,
+                requested_age_months=(
+                    session.get("customer_age_months") if is_child_product else None
+                ),
+                measurement_type=measurement_type,
             )
             if missing:
                 return _whatsapp_detail_question(session, missing)
@@ -2933,10 +3208,14 @@ def advance_whatsapp_structured_order(
                         f"الكمية المتاحة لا تكفي للكمية المطلوبة {requested['quantity']}."
                     ),
                 }
-            if error == "weight_unavailable":
+            if error == f"{measurement_type}_unavailable":
                 return {
                     "kind": "reply", "session_mode": "set", "session": session,
-                    "text": f"الوزن المذكور لا يطابق خيارات المقاس {requested['size']} المسجلة.",
+                    "text": (
+                        f"العمر المذكور لا يطابق خيارات المقاس {requested['size']} المسجلة."
+                        if is_child_product
+                        else f"الوزن المذكور لا يطابق خيارات المقاس {requested['size']} المسجلة."
+                    ),
                 }
             if error or variant is None:
                 return {
@@ -2960,14 +3239,24 @@ def advance_whatsapp_structured_order(
     elif not session.get("variant_id"):
         requested_size = session.get("requested_size")
         variant, missing, error = _resolve_product_variant(
-            variants, requested_size, session.get("customer_weight_kg"),
+            variants,
+            requested_size,
+            session.get("customer_weight_kg") if not is_child_product else None,
+            requested_age_months=(
+                session.get("customer_age_months") if is_child_product else None
+            ),
+            measurement_type=measurement_type,
         )
         if missing:
             return _whatsapp_detail_question(session, missing)
-        if error == "weight_unavailable":
+        if error == f"{measurement_type}_unavailable":
             return {
                 "kind": "reply", "session_mode": "set", "session": session,
-                "text": "الوزن المذكور لا يطابق خيارات المنتج المسجلة.",
+                "text": (
+                    "العمر المذكور لا يطابق خيارات المنتج المسجلة."
+                    if is_child_product
+                    else "الوزن المذكور لا يطابق خيارات المنتج المسجلة."
+                ),
             }
         if error == "unavailable":
             return {
@@ -3015,7 +3304,7 @@ async def _whatsapp_product_reply(session: dict, analysis: dict) -> str:
     result = await _execute_db_query(
         supabase_admin.table("products")
         .select(
-            "name, retail_price, product_variants(size_label, stock_qty, weight_kg_min, weight_kg_max)"
+            "product_type_id, name, retail_price, product_variants(size_label, stock_qty, weight_kg_min, weight_kg_max, age_min_months, age_max_months)"
         )
         .eq("id", session["product_id"])
         .eq("owner_id", session["owner_id"])
@@ -5519,7 +5808,7 @@ def get_product_full_details(
     try:
         prod_res = (
             supabase_admin.table("products")
-            .select("*, product_colors(id), product_variants(id, size_label, stock_qty, weight_kg_min, weight_kg_max), product_images(id, image_url, image_type)")
+            .select("*, product_colors(id), product_variants(id, size_label, stock_qty, weight_kg_min, weight_kg_max, age_min_months, age_max_months), product_images(id, image_url, image_type)")
             .eq("id", product_id)
             .eq("owner_id", user_id)
             .single()
@@ -5562,10 +5851,6 @@ async def update_product(
         name = form.get("name")
         retail_price_str = form.get("retail_price")
         wholesale_price_str = form.get("wholesale_price")
-        weight_kg_form_value = form.get("weight_kg")
-        has_weight_range = (
-            "weight_kg_min" in form or "weight_kg_max" in form
-        )
         product_status = form.get("status", "draft")
         description = form.get("description")
         colors_json = form.get("colors_json", "[]")
@@ -5581,7 +5866,8 @@ async def update_product(
             supabase_admin.table("products")
             .select(
                 "model_number, owner_id, manual_stock_deduction, "
-                "weight_kg_min, weight_kg_max"
+                "product_type_id, weight_kg_min, weight_kg_max, "
+                "age_min_months, age_max_months"
             )
             .eq("id", product_id)
             .eq("owner_id", user_id)
@@ -5596,18 +5882,31 @@ async def update_product(
 
         old_model_number = current_prod_res.data[0]["model_number"]
         current_product = current_prod_res.data[0]
-        if has_weight_range:
-            weight_kg_min, weight_kg_max = _parse_optional_integer_weight_range(
-                form.get("weight_kg_min"),
-                form.get("weight_kg_max"),
+        try:
+            current_type_id = int(current_product.get("product_type_id", 1))
+        except (TypeError, ValueError):
+            current_type_id = -1
+        current_type = next(
+            (
+                code for code, product_type_id in _PRODUCT_TYPE_IDS.items()
+                if product_type_id == current_type_id
+            ),
+            None,
+        )
+        if current_type is None:
+            raise HTTPException(status_code=409, detail="نوع المنتج الحالي غير صالح")
+        product_type = _parse_product_type(form.get("product_type"), current_type)
+        if product_type != current_type:
+            raise HTTPException(
+                status_code=409,
+                detail="لا يمكن تغيير نوع المنتج بعد إنشائه؛ أنشئ منتجاً جديداً بالنوع المطلوب",
             )
-        elif weight_kg_form_value is not None:
-            _reject_legacy_weight(weight_kg_form_value)
-            weight_kg_min = None
-            weight_kg_max = None
-        else:
-            weight_kg_min = current_product.get("weight_kg_min")
-            weight_kg_max = current_product.get("weight_kg_max")
+        (
+            weight_kg_min,
+            weight_kg_max,
+            age_min_months,
+            age_max_months,
+        ) = _parse_product_measurements(form, product_type, current_product)
         manual_stock_deduction = _parse_boolean_form_value(
             form.get("manual_stock_deduction"),
             default=current_prod_res.data[0].get("manual_stock_deduction", False),
@@ -5626,7 +5925,10 @@ async def update_product(
                 raise HTTPException(status_code=400, detail="رقم الموديل هذا مستخدم بالفعل لمنتج آخر، اختر رقماً فريداً")
 
         colors_data = _parse_product_inventory_groups(colors_json)
-        product_variants = _product_variants(colors_data[0]) if colors_data else []
+        product_variants = (
+            _product_variants(colors_data[0], product_type=product_type)
+            if colors_data else []
+        )
         deleted_image_ids = json.loads(deleted_image_ids_json)
         qr_code_value = _product_qr_value(product_id)
         await _check_uploaded_qr_images(form, len(colors_data), qr_code_value)
@@ -5656,7 +5958,7 @@ async def update_product(
 
         old_colors_res = await _execute_db_query(
             supabase_admin.table("products")
-            .select("product_colors(id), product_variants(id, size_label, weight_kg_min, weight_kg_max)")
+            .select("product_colors(id), product_variants(id, size_label, weight_kg_min, weight_kg_max, age_min_months, age_max_months)")
             .eq("id", product_id)
             .eq("owner_id", user_id)
         )
@@ -5704,6 +6006,8 @@ async def update_product(
             "wholesale_price": wholesale_price,
             "weight_kg_min": weight_kg_min,
             "weight_kg_max": weight_kg_max,
+            "age_min_months": age_min_months,
+            "age_max_months": age_max_months,
             "status": product_status,
             "manual_stock_deduction": manual_stock_deduction,
             "updated_at": datetime.now(timezone.utc).isoformat()
@@ -5746,6 +6050,8 @@ async def update_product(
                         "stock_qty": variant["stock_qty"],
                         "weight_kg_min": variant["weight_kg_min"],
                         "weight_kg_max": variant["weight_kg_max"],
+                        "age_min_months": variant["age_min_months"],
+                        "age_max_months": variant["age_max_months"],
                     })
                     .eq("id", variant_id)
                     .eq("product_id", product_id)
