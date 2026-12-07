@@ -737,92 +737,22 @@ async def _find_product_from_qr(
     owner_id: Optional[str] = None,
 ) -> Optional[dict]:
     value = qr_value.strip()
-    product_id = None
-    if value.upper().startswith(_PRODUCT_QR_PREFIX):
-        try:
-            product_id = str(UUID(value[len(_PRODUCT_QR_PREFIX):]))
-        except ValueError:
-            pass
-    if product_id is not None:
-        query = (
-            supabase_admin.table("products").select(columns)
-            .eq("id", product_id).neq("status", "archived")
-        )
-        if owner_id is not None:
-            query = query.eq("owner_id", owner_id)
-        result = await _execute_db_query(query.limit(1))
-        return result.data[0] if result.data else None
-
-    merchant_name = None
-    if value.startswith("["):
-        try:
-            parsed = json.loads(value)
-        except ValueError:
-            return None
-        if (
-            not isinstance(parsed, list)
-            or len(parsed) != 2
-            or not all(isinstance(part, str) and part for part in parsed)
-        ):
-            return None
-        merchant_name, model_number = parsed
-    else:
-        model_number = value[4:].strip() if value.upper().startswith("BAR-") else value
-    if not model_number:
+    if not value.upper().startswith(_PRODUCT_QR_PREFIX):
         return None
 
-    query = supabase_admin.table("products").select(columns).neq("status", "archived")
+    try:
+        product_id = str(UUID(value[len(_PRODUCT_QR_PREFIX):]))
+    except ValueError:
+        return None
+
+    query = (
+        supabase_admin.table("products").select(columns)
+        .eq("id", product_id).neq("status", "archived")
+    )
     if owner_id is not None:
         query = query.eq("owner_id", owner_id)
-    query = (
-        query.eq("model_number", model_number)
-        if merchant_name is not None
-        else query.ilike("model_number", model_number)
-    )
     result = await _execute_db_query(query.limit(1))
-    if result.data:
-        product = result.data[0]
-        if merchant_name is None:
-            return product
-        actual_name = await run_in_threadpool(_merchant_identity, product["owner_id"])
-        if actual_name == merchant_name:
-            return product
-
-    alias_query = (
-        supabase_admin.table("product_model_aliases")
-        .select("product_id, owner_id")
-        .eq("model_number", model_number)
-    )
-    if merchant_name is not None:
-        alias_query = alias_query.eq("merchant_name", merchant_name)
-    if owner_id is not None:
-        alias_query = alias_query.eq("owner_id", owner_id)
-    alias_result = await _execute_db_query(alias_query.limit(2))
-    aliases = alias_result.data or []
-    if not aliases or (
-        merchant_name is None and owner_id is None and len(aliases) > 1
-    ):
-        return None
-
-    for alias in aliases:
-        product_query = (
-            supabase_admin.table("products").select(columns)
-            .eq("id", alias["product_id"])
-            .eq("owner_id", alias["owner_id"])
-            .neq("status", "archived")
-        )
-        product_result = await _execute_db_query(product_query.limit(1))
-        if not product_result.data:
-            continue
-        product = product_result.data[0]
-        if merchant_name is not None:
-            actual_name = await run_in_threadpool(
-                _merchant_identity, product["owner_id"]
-            )
-            if actual_name != merchant_name:
-                continue
-        return product
-    return None
+    return result.data[0] if result.data else None
 
 
 # ==================== دالة توليد ودمج الباركود على الصورة ====================
@@ -1254,7 +1184,6 @@ def _is_duplicate_model_number_error(error: Exception) -> bool:
             constraint in error_text
             for constraint in (
                 "products_model_number_unique",
-                "product_model_aliases_merchant_model_number_key",
             )
         )
     )
@@ -1358,9 +1287,6 @@ async def add_product_with_images(
             raise HTTPException(status_code=400, detail="رقم الموديل مطلوب")
         if not name:
             raise HTTPException(status_code=400, detail="اسم المنتج مطلوب")
-        merchant_name = await run_in_threadpool(_merchant_identity, user_id)
-        if not merchant_name:
-            raise HTTPException(status_code=400, detail="احفظ اسم التاجر في الإعدادات أولاً")
         retail_price = _parse_product_price(form.get("retail_price"), "سعر التجزئة")
         wholesale_price = (
             _parse_product_price(form.get("wholesale_price"), "سعر الجملة")
@@ -5876,10 +5802,6 @@ async def update_product(
         if not current_prod_res.data:
             raise HTTPException(status_code=404, detail="المنتج غير موجود أو ليس لديك صلاحية لتعديله")
 
-        merchant_name = await run_in_threadpool(_merchant_identity, user_id)
-        if not merchant_name:
-            raise HTTPException(status_code=400, detail="احفظ اسم التاجر في الإعدادات أولاً")
-
         old_model_number = current_prod_res.data[0]["model_number"]
         current_product = current_prod_res.data[0]
         try:
@@ -5972,30 +5894,6 @@ async def update_product(
         old_by_size = {item["size_label"]: item["id"] for item in old_variants}
         if len(old_by_size) != len(old_variants):
             raise HTTPException(status_code=409, detail="توجد مقاسات مكررة في مخزون المنتج")
-
-        if model_number != old_model_number:
-            alias_query = (
-                supabase_admin.table("product_model_aliases")
-                .select("product_id")
-                .eq("merchant_name", merchant_name)
-                .eq("model_number", old_model_number)
-            )
-            alias_result = await _execute_db_query(alias_query.limit(1))
-            if alias_result.data:
-                if str(alias_result.data[0]["product_id"]) != product_id:
-                    raise HTTPException(
-                        status_code=409,
-                        detail="رقم الموديل السابق مرتبط بباركود منتج آخر.",
-                    )
-            else:
-                await _execute_db_query(
-                    supabase_admin.table("product_model_aliases").insert({
-                        "owner_id": user_id,
-                        "product_id": product_id,
-                        "merchant_name": merchant_name,
-                        "model_number": old_model_number,
-                    })
-                )
 
         # 5. تحديث البيانات الأساسية (مع بقاء product_id ثابتاً)
         prod_data = {
