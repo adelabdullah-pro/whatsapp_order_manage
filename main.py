@@ -1189,6 +1189,16 @@ def _is_duplicate_model_number_error(error: Exception) -> bool:
     )
 
 
+def _is_unknown_product_type_error(error: Exception) -> bool:
+    error_code = str(getattr(error, "code", ""))
+    error_text = " ".join(
+        str(getattr(error, attribute, ""))
+        for attribute in ("message", "details", "hint")
+    )
+    error_text = f"{error_text} {error!r}".lower()
+    return error_code == "23514" and "unknown_product_type" in error_text
+
+
 def _parse_product_inventory_groups(value: str) -> list[dict]:
     try:
         groups = json.loads(value)
@@ -1490,6 +1500,14 @@ async def add_product_with_images(
             raise HTTPException(
                 status_code=409,
                 detail="رقم الموديل مستخدم بالفعل، يرجى إدخال رقم آخر.",
+            ) from e
+        if _is_unknown_product_type_error(e):
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=(
+                    "نوع المنتج غير مهيأ في النظام، لذلك لم يكتمل الحفظ. "
+                    "راجع قائمة المنتجات قبل إعادة المحاولة، وتواصل مع الدعم."
+                ),
             ) from e
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
