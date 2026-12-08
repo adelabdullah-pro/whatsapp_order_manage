@@ -952,7 +952,11 @@ def get_products(
         # جلب المنتجات التي لم يتم أرشفعتها فقط للتاجر الحالي
         query = (
             supabase_admin.table("products")
-            .select("*")
+            .select(
+                "*, product_colors(id), "
+                "product_variants(id, size_label, stock_qty, weight_kg_min, "
+                "weight_kg_max, age_min_months, age_max_months)"
+            )
             .eq("owner_id", user_id)
             .neq("status", "archived") # استبعاد المنتجات المؤرشفة منطقياً
             .order("created_at", desc=True)
