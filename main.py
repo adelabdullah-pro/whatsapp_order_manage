@@ -144,37 +144,6 @@ async def _end_product_write(product_id: str, user_id: str, token: str):
         raise RuntimeError("Product write lock could not be released")
 
 
-def _cleanup_product_images(product_id: str, user_id: str) -> bool:
-    params = {"p_product_id": product_id, "p_owner_id": user_id}
-    paths = supabase_admin.rpc("product_cleanup_paths", params).execute().data
-    if paths is None:
-        return True
-    if not isinstance(paths, list) or not all(isinstance(path, str) for path in paths):
-        raise ValueError("Invalid product image cleanup paths")
-    bucket = supabase_admin.storage.from_("product-images")
-    for offset in range(0, len(paths), 100):
-        bucket.remove(paths[offset:offset + 100])
-    return supabase_admin.rpc("finish_product_image_cleanup", params).execute().data is True
-
-
-def _retry_product_image_cleanup(user_id: str) -> bool:
-    jobs = (
-        supabase_admin.table("product_image_cleanup").select("product_id")
-        .eq("owner_id", user_id).limit(20).execute().data
-    )
-    if not isinstance(jobs, list):
-        raise ValueError("Invalid product image cleanup queue")
-    pending = len(jobs) == 20
-    for job in jobs:
-        try:
-            if not _cleanup_product_images(str(job["product_id"]), user_id):
-                pending = True
-        except Exception as error:
-            print("Product image cleanup retry failed:", repr(error))
-            pending = True
-    return pending
-
-
 # ==================== إعدادات WhatsApp API ====================
 
 WHATSAPP_VERIFY_TOKEN = os.getenv("WHATSAPP_VERIFY_TOKEN")
@@ -746,7 +715,7 @@ async def _find_product_from_qr(
 
     query = (
         supabase_admin.table("products").select(columns)
-        .eq("id", product_id).neq("status", "archived")
+        .eq("id", product_id).eq("status", "active")
     )
     if owner_id is not None:
         query = query.eq("owner_id", owner_id)
@@ -930,6 +899,7 @@ def get_products(
     offset: int = 0,
     cursor_created_at: Optional[str] = None,
     cursor_id: Optional[str] = None,
+    product_status: Optional[Literal["draft", "active", "archived"]] = None,
     user_id: str = Depends(require_store_permission("products.view")),
 ):
     try:
@@ -968,12 +938,8 @@ def get_products(
                     detail="مؤشر صفحة المنتجات غير صالح",
                 ) from error
 
-        cleanup_pending = (
-            _retry_product_image_cleanup(user_id)
-            if offset == 0 and cursor_created_at is None
-            else False
-        )
-        # جلب المنتجات التي لم يتم أرشفعتها فقط للتاجر الحالي
+        cleanup_pending = False
+        # تعرض شاشة الإدارة المسودات والنشطة؛ الأرشيف يُطلب صراحة.
         query = (
             supabase_admin.table("products")
             .select(
@@ -981,10 +947,13 @@ def get_products(
                 "weight_kg_max, age_min_months, age_max_months)"
             )
             .eq("owner_id", user_id)
-            .neq("status", "archived") # استبعاد المنتجات المؤرشفة منطقياً
             .order("created_at", desc=True)
             .order("id", desc=True)
         )
+        if product_status is None:
+            query = query.neq("status", "archived")
+        else:
+            query = query.eq("status", product_status)
         search_term = (model_number or "").strip()[:100]
         if search_term:
             escaped_search = (
@@ -1116,6 +1085,15 @@ def _parse_product_type(value: Any, default: str = "women") -> str:
     if product_type not in _PRODUCT_TYPE_IDS:
         raise HTTPException(status_code=400, detail="نوع المنتج غير صالح")
     return product_type
+
+
+def _parse_product_status(value: Any) -> str:
+    if not isinstance(value, str) or value not in {"draft", "active"}:
+        raise HTTPException(
+            status_code=422,
+            detail="حالة المنتج غير صالحة؛ استخدم مسودة أو نشط",
+        )
+    return value
 
 
 def _has_form_value(value: Any) -> bool:
@@ -1353,7 +1331,7 @@ async def add_product_with_images(
             age_max_months,
         ) = _parse_product_measurements(form, product_type)
 
-        product_status = form.get("status", "draft")
+        product_status = _parse_product_status(form.get("status", "draft"))
         description = form.get("description")
         variants_json = form.get("variants_json", "[]")
         manual_stock_deduction = _parse_boolean_form_value(
@@ -1499,6 +1477,7 @@ async def add_product_with_images(
 @app.get("/api/product-images")
 def get_product_images(
     product_ids: Optional[str] = None,
+    include_archived: bool = False,
     user_id: str = Depends(require_store_permission("products.view"))
 ):
     try:
@@ -1525,7 +1504,11 @@ def get_product_images(
             supabase_admin.table("products")
             .select("id")
             .eq("owner_id", user_id)
-            .neq("status", "archived")
+        )
+        products_query = (
+            products_query.eq("status", "archived")
+            if include_archived
+            else products_query.neq("status", "archived")
         )
         if requested_product_ids is not None:
             products_query = products_query.in_("id", requested_product_ids)
@@ -2714,7 +2697,7 @@ async def _whatsapp_product_reply(session: dict, analysis: dict) -> str:
         )
         .eq("id", session["product_id"])
         .eq("owner_id", session["owner_id"])
-        .neq("status", "archived")
+        .eq("status", "active")
         .limit(1)
     )
     if not result.data:
@@ -4076,6 +4059,11 @@ def update_order_status(
                 status_code=409,
                 detail="لا يمكن إعادة فتح الطلب لأن أحد منتجاته مؤرشف",
             ) from e
+        if "PRODUCT_NOT_ACTIVE" in str(e):
+            raise HTTPException(
+                status_code=409,
+                detail="لا يمكن إعادة فتح الطلب لأن أحد منتجاته غير نشط",
+            ) from e
         if "INSUFFICIENT_INVENTORY" in str(e):
             raise HTTPException(
                 status_code=409,
@@ -4365,6 +4353,11 @@ def create_manual_order(
         raise
     except Exception as error:
         print("❌ Error creating manual order:", repr(error))
+        if "PRODUCT_NOT_ACTIVE" in str(error):
+            raise HTTPException(
+                status_code=409,
+                detail="أصبح أحد المنتجات غير نشط؛ حدّث القائمة قبل تسجيل الطلب",
+            ) from error
         if "INSUFFICIENT_INVENTORY" in str(error):
             raise HTTPException(
                 status_code=409,
@@ -4497,6 +4490,11 @@ def create_order(
         raise
     except Exception as e:
         print("❌ Error creating POS order:", repr(e))
+        if "PRODUCT_NOT_ACTIVE" in str(e):
+            raise HTTPException(
+                status_code=409,
+                detail="أصبح أحد المنتجات غير نشط؛ حدّث القائمة قبل إتمام البيع",
+            ) from e
         raise HTTPException(status_code=500, detail=str(e))
 
 # ==================== نموذج إعدادات المتجر (Store Settings Model) ====================
@@ -5170,50 +5168,92 @@ def delete_product(
             "p_product_id": product_id, "p_owner_id": user_id,
         }).execute().data
         errors = {
-            "not_found": (404, "المنتج غير موجود أو ليس لديك صلاحية لحذفه"),
+            "not_found": (404, "المنتج غير موجود أو ليس لديك صلاحية لأرشفته"),
             "busy": (409, "توجد عملية تعديل أو حفظ للمنتج؛ حاول مجدداً بعد انتهائها"),
-            "active_orders": (409, "لا يمكن حذف المنتج قبل استلام أو إلغاء جميع طلباته"),
-            "unsupported_images": (409, "تعذر حذف الصور لأن بعض مساراتها تحتاج إلى مراجعة"),
+            "active_orders": (409, "لا يمكن أرشفة المنتج قبل استلام أو إلغاء جميع طلباته"),
         }
         if result in errors:
             code, detail = errors[result]
             raise HTTPException(status_code=code, detail=detail)
         if result != "ready":
             raise RuntimeError("Invalid archive product response")
-        if not _cleanup_product_images(product_id, user_id):
-            raise HTTPException(
-                status_code=503,
-                detail="أُرشف المنتج لكن لم يكتمل حذف الصور؛ ستُعاد المحاولة عند فتح قائمة المنتجات",
-            )
         return {
             "status": "success",
-            "message": "تمت أرشفة المنتج وحذف صوره مع الحفاظ على بيانات الطلبات"
+            "message": "تمت أرشفة المنتج مع الاحتفاظ بصوره وبياناته والطلبات السابقة"
         }
 
     except HTTPException:
         raise
     except Exception as e:
-        print("❌ Error archiving product or deleting images:", repr(e))
+        print("❌ Error archiving product:", repr(e))
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="تعذر إكمال الأرشفة أو حذف الصور؛ تحقق من قائمة المنتجات وأعد المحاولة"
+            detail="تعذر إكمال أرشفة المنتج؛ تحقق من القائمة ثم أعد المحاولة"
         )
+
+
+class ProductRestoreRequest(BaseModel):
+    status: Literal["draft", "active"] = "draft"
+
+
+@app.post("/api/products/{product_id}/restore")
+def restore_product(
+    product_id: str,
+    data: ProductRestoreRequest,
+    user_id: str = Depends(require_store_permission("products.archive")),
+):
+    try:
+        result = supabase_admin.rpc(
+            "restore_archived_product",
+            {
+                "p_product_id": product_id,
+                "p_owner_id": user_id,
+                "p_status": data.status,
+            },
+        ).execute().data
+        errors = {
+            "not_found": (404, "المنتج غير موجود أو ليس لديك صلاحية لاستعادته"),
+            "busy": (409, "توجد عملية حفظ للمنتج؛ حاول مجدداً بعد انتهائها"),
+            "not_archived": (409, "المنتج لم يعد مؤرشفاً"),
+            "invalid_status": (422, "حالة الاستعادة يجب أن تكون مسودة أو نشط"),
+        }
+        if result in errors:
+            code, detail = errors[result]
+            raise HTTPException(status_code=code, detail=detail)
+        if result != "ready":
+            raise RuntimeError("Invalid restore product response")
+        return {
+            "status": "success",
+            "message": "تمت استعادة المنتج مع الاحتفاظ بصوره وبياناته",
+            "product_status": data.status,
+        }
+    except HTTPException:
+        raise
+    except Exception as error:
+        print("❌ Error restoring product:", repr(error))
+        raise HTTPException(
+            status_code=503,
+            detail="تعذر استعادة المنتج؛ تحقق من القائمة ثم أعد المحاولة",
+        ) from error
+
 
 # ==================== جلب التفاصيل الكاملة للمنتج (لشاشة التعديل) ====================
 @app.get("/api/products/{product_id}/details")
 def get_product_full_details(
     product_id: str,
+    saleable_only: bool = False,
     user_id: str = Depends(require_store_permission("products.view"))
 ):
     try:
-        prod_res = (
+        product_query = (
             supabase_admin.table("products")
             .select("*, product_variants(id, size_label, stock_qty, weight_kg_min, weight_kg_max, age_min_months, age_max_months), product_images(id, image_url, image_type)")
             .eq("id", product_id)
             .eq("owner_id", user_id)
-            .single()
-            .execute()
         )
+        if saleable_only:
+            product_query = product_query.eq("status", "active")
+        prod_res = product_query.single().execute()
         if not prod_res.data:
             raise HTTPException(status_code=404, detail="المنتج غير موجود")
 
@@ -5244,7 +5284,7 @@ async def update_product(
         name = form.get("name")
         retail_price_str = form.get("retail_price")
         wholesale_price_str = form.get("wholesale_price")
-        product_status = form.get("status", "draft")
+        requested_product_status = form.get("status")
         description = form.get("description")
         variants_json = form.get("variants_json", "[]")
         deleted_image_ids_json = form.get("deleted_image_ids", "[]")
@@ -5258,7 +5298,7 @@ async def update_product(
         current_prod_res = await _execute_db_query(
             supabase_admin.table("products")
             .select(
-                "model_number, owner_id, manual_stock_deduction, "
+                "model_number, owner_id, status, manual_stock_deduction, "
                 "product_type_id, weight_kg_min, weight_kg_max, "
                 "age_min_months, age_max_months"
             )
@@ -5271,6 +5311,11 @@ async def update_product(
 
         old_model_number = current_prod_res.data[0]["model_number"]
         current_product = current_prod_res.data[0]
+        product_status = _parse_product_status(
+            requested_product_status
+            if requested_product_status is not None
+            else current_product.get("status", "draft")
+        )
         try:
             current_type_id = int(current_product.get("product_type_id", 1))
         except (TypeError, ValueError):
