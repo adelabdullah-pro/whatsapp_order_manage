@@ -945,7 +945,8 @@ def get_products(
         query = (
             supabase_admin.table("products")
             .select(
-                "*, product_variants(id, size_label, stock_qty, weight_kg_min, "
+                "*, product_types!inner(code, name_ar, measurement_mode), "
+                "product_variants(id, size_label, stock_qty, weight_kg_min, "
                 "weight_kg_max, age_min_months, age_max_months)"
             )
             .eq("owner_id", user_id)
@@ -978,6 +979,7 @@ def get_products(
         for product in products:
             product.pop("client_payload_hash", None)
             product.pop("client_sync_complete", None)
+            _flatten_product_type(product)
         has_more = limit is not None and len(products) > limit
         if limit is not None:
             products = products[:limit]
@@ -1081,7 +1083,8 @@ def get_product_changes(
         query = (
             supabase_admin.table("products")
             .select(
-                "*, product_variants(id, size_label, stock_qty, weight_kg_min, "
+                "*, product_types!inner(code, name_ar, measurement_mode), "
+                "product_variants(id, size_label, stock_qty, weight_kg_min, "
                 "weight_kg_max, age_min_months, age_max_months)"
             )
             .eq("owner_id", user_id)
@@ -1104,6 +1107,7 @@ def get_product_changes(
         for product in products:
             product.pop("client_payload_hash", None)
             product.pop("client_sync_complete", None)
+            _flatten_product_type(product)
 
         next_cursor = None
         if products:
@@ -1208,11 +1212,157 @@ def _parse_optional_age_range(
 _PRODUCT_TYPE_IDS = {"women": 1, "children": 2}
 
 
+class ProductTypeMutation(BaseModel):
+    code: str
+    name_ar: str
+    is_active: bool = True
+    measurement_mode: Literal["weight", "age"]
+
+
+class ProductSubcategoryMutation(BaseModel):
+    id: Optional[str] = None
+    product_type_id: int
+    code: str
+    name_ar: str
+    is_active: bool = True
+
+
+def _validated_product_type_fields(payload: ProductTypeMutation) -> dict:
+    code = payload.code.strip().lower()
+    name_ar = payload.name_ar.strip()
+    if not re.fullmatch(r"[a-z][a-z0-9_]*", code):
+        raise HTTPException(status_code=422, detail="كود القسم الرئيسي غير صالح")
+    if not name_ar:
+        raise HTTPException(status_code=422, detail="اسم القسم الرئيسي مطلوب")
+    return {
+        "code": code,
+        "name_ar": name_ar,
+        "is_active": payload.is_active,
+        "measurement_mode": payload.measurement_mode,
+    }
+
+
+def _validated_subcategory_fields(payload: ProductSubcategoryMutation) -> dict:
+    code = payload.code.strip().upper()
+    name_ar = payload.name_ar.strip()
+    if not re.fullmatch(r"[A-Z]+", code):
+        raise HTTPException(
+            status_code=422,
+            detail="كود القسم الفرعي يجب أن يحتوي أحرفاً إنجليزية كبيرة فقط",
+        )
+    if not name_ar:
+        raise HTTPException(status_code=422, detail="اسم القسم الفرعي مطلوب")
+    if not 1 <= payload.product_type_id <= 32767:
+        raise HTTPException(status_code=422, detail="القسم الرئيسي غير صالح")
+    return {
+        "product_type_id": payload.product_type_id,
+        "code": code,
+        "name_ar": name_ar,
+        "is_active": payload.is_active,
+    }
+
+
+async def _resolve_product_subcategory(
+    *,
+    subcategory_id: Any,
+    product_type_id: Any,
+    model_number: str,
+    allow_inactive: bool = False,
+) -> tuple[str, int, str]:
+    try:
+        normalized_subcategory_id = str(UUID(str(subcategory_id).strip()))
+    except (TypeError, ValueError) as error:
+        raise HTTPException(
+            status_code=422,
+            detail="يجب اختيار قسم فرعي صالح",
+        ) from error
+
+    try:
+        requested_type_id = int(product_type_id)
+    except (TypeError, ValueError) as error:
+        raise HTTPException(
+            status_code=422,
+            detail="يجب اختيار قسم رئيسي صالح",
+        ) from error
+
+    result = await _execute_db_query(
+        supabase_admin.table("product_subcategories")
+        .select(
+            "id, product_type_id, code, is_active, "
+            "product_types!inner(id, is_active, measurement_mode)"
+        )
+        .eq("id", normalized_subcategory_id)
+        .limit(1)
+    )
+    if not result.data:
+        raise HTTPException(status_code=422, detail="القسم الفرعي غير موجود")
+    subcategory = result.data[0]
+    parent = subcategory.get("product_types")
+    if isinstance(parent, list):
+        parent = parent[0] if parent else None
+    if not isinstance(parent, dict):
+        raise HTTPException(status_code=503, detail="تعذر التحقق من القسم الرئيسي")
+    try:
+        actual_type_id = int(subcategory["product_type_id"])
+    except (KeyError, TypeError, ValueError) as error:
+        raise HTTPException(status_code=503, detail="بيانات القسم الفرعي غير صالحة") from error
+    if actual_type_id != requested_type_id:
+        raise HTTPException(
+            status_code=422,
+            detail="القسم الفرعي لا يتبع القسم الرئيسي المختار",
+        )
+    if not allow_inactive and (
+        subcategory.get("is_active") is not True
+        or parent.get("is_active") is not True
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail="لا يمكن إنشاء منتجات ضمن قسم غير نشط",
+        )
+
+    code = str(subcategory.get("code") or "")
+    normalized_model_number = model_number.strip().upper()
+    if len(normalized_model_number) > 100:
+        raise HTTPException(status_code=422, detail="رقم الموديل طويل جداً")
+    suffix = (
+        normalized_model_number[len(code):]
+        if code and normalized_model_number.startswith(code)
+        else ""
+    )
+    if not suffix or not re.fullmatch(r"[0-9]+", suffix) or int(suffix) <= 0:
+        raise HTTPException(
+            status_code=422,
+            detail="رقم الموديل يجب أن يكون كود القسم متبوعاً برقم موجب",
+        )
+    measurement_mode = parent.get("measurement_mode")
+    if measurement_mode not in {"weight", "age"}:
+        raise HTTPException(
+            status_code=503,
+            detail="نوع القياس للقسم الرئيسي غير مهيأ",
+        )
+    return normalized_subcategory_id, actual_type_id, measurement_mode
+
+
 def _parse_product_type(value: Any, default: str = "women") -> str:
     product_type = str(value or default).strip().lower()
+    if product_type == "weight":
+        product_type = "women"
+    elif product_type == "age":
+        product_type = "children"
     if product_type not in _PRODUCT_TYPE_IDS:
         raise HTTPException(status_code=400, detail="نوع المنتج غير صالح")
     return product_type
+
+
+def _flatten_product_type(product: dict) -> dict:
+    product_type = product.pop("product_types", None)
+    if isinstance(product_type, list):
+        product_type = product_type[0] if product_type else None
+    if isinstance(product_type, dict):
+        product["product_type_code"] = product_type.get("code")
+        product["product_type_name_ar"] = product_type.get("name_ar")
+        product["measurement_mode"] = product_type.get("measurement_mode")
+    return product
 
 
 def _parse_product_status(value: Any) -> str:
@@ -1455,6 +1605,327 @@ async def _hash_uploaded_product_images(images: list[Any]) -> list[str]:
     return image_hashes
 
 
+@app.get("/api/product-categories")
+def get_product_categories(
+    user_id: str = Depends(require_store_permission("products.view")),
+):
+    try:
+        types = (
+            supabase_admin.table("product_types")
+            .select("id, code, name_ar, is_active, measurement_mode")
+            .order("id")
+            .execute()
+            .data
+            or []
+        )
+        subcategories = (
+            supabase_admin.table("product_subcategories")
+            .select("id, product_type_id, code, name_ar, is_active, created_at")
+            .order("product_type_id")
+            .order("code")
+            .execute()
+            .data
+            or []
+        )
+        return {
+            "status": "success",
+            "data": {
+                "product_types": types,
+                "product_subcategories": subcategories,
+            },
+        }
+    except Exception as error:
+        store_member_logger.exception("Failed to load product categories")
+        raise HTTPException(
+            status_code=503,
+            detail="تعذر تحميل الأقسام؛ تحقق من تطبيق ترحيل قياس الأقسام",
+        ) from error
+
+
+@app.post("/api/product-types", status_code=201)
+async def create_product_type(
+    payload: ProductTypeMutation,
+    access: StoreAccess = Depends(require_store_owner),
+):
+    values = _validated_product_type_fields(payload)
+    try:
+        existing = await _execute_db_query(
+            supabase_admin.table("product_types")
+            .select("id, code, name_ar, is_active, measurement_mode")
+            .eq("code", values["code"])
+            .limit(1)
+        )
+        if existing.data:
+            row = existing.data[0]
+            if all(row.get(key) == value for key, value in values.items()):
+                return {"status": "success", "data": row}
+            raise HTTPException(status_code=409, detail="كود القسم مستخدم بالفعل")
+        result = await _execute_db_query(
+            supabase_admin.table("product_types").insert(values)
+        )
+        if not result.data:
+            raise HTTPException(status_code=503, detail="تعذر إنشاء القسم الرئيسي")
+        return {"status": "success", "data": result.data[0]}
+    except HTTPException:
+        raise
+    except Exception as error:
+        if getattr(error, "code", None) == "23505":
+            raise HTTPException(
+                status_code=409,
+                detail="كود القسم مستخدم بالفعل",
+            ) from error
+        store_member_logger.exception("Failed to create product type")
+        raise HTTPException(status_code=503, detail="تعذر إنشاء القسم الرئيسي") from error
+
+
+@app.put("/api/product-types/{product_type_id}")
+async def update_product_type(
+    product_type_id: int,
+    payload: ProductTypeMutation,
+    access: StoreAccess = Depends(require_store_owner),
+):
+    values = _validated_product_type_fields(payload)
+    if not 1 <= product_type_id <= 32767:
+        raise HTTPException(status_code=422, detail="معرّف القسم الرئيسي غير صالح")
+    try:
+        existing = await _execute_db_query(
+            supabase_admin.table("product_types")
+            .select("id, measurement_mode")
+            .eq("id", product_type_id)
+            .limit(1)
+        )
+        if not existing.data:
+            raise HTTPException(status_code=404, detail="القسم الرئيسي غير موجود")
+        if existing.data[0].get("measurement_mode") != values["measurement_mode"]:
+            raise HTTPException(
+                status_code=409,
+                detail="لا يمكن تغيير قاعدة القياس بعد إنشاء القسم؛ أنشئ قسماً جديداً",
+            )
+        result = await _execute_db_query(
+            supabase_admin.table("product_types")
+            .update(values)
+            .eq("id", product_type_id)
+        )
+        if not result.data:
+            raise HTTPException(status_code=404, detail="القسم الرئيسي غير موجود")
+        return {"status": "success", "data": result.data[0]}
+    except HTTPException:
+        raise
+    except Exception as error:
+        if getattr(error, "code", None) == "23505":
+            raise HTTPException(
+                status_code=409,
+                detail="كود القسم مستخدم بالفعل",
+            ) from error
+        store_member_logger.exception("Failed to update product type")
+        raise HTTPException(status_code=503, detail="تعذر تعديل القسم الرئيسي") from error
+
+
+@app.delete("/api/product-types/{product_type_id}")
+async def delete_product_type(
+    product_type_id: int,
+    access: StoreAccess = Depends(require_store_owner),
+):
+    if not 1 <= product_type_id <= 32767:
+        raise HTTPException(status_code=422, detail="معرّف القسم الرئيسي غير صالح")
+    try:
+        product = await _execute_db_query(
+            supabase_admin.table("products")
+            .select("id")
+            .eq("product_type_id", product_type_id)
+            .limit(1)
+        )
+        subcategory = await _execute_db_query(
+            supabase_admin.table("product_subcategories")
+            .select("id")
+            .eq("product_type_id", product_type_id)
+            .limit(1)
+        )
+        if product.data or subcategory.data:
+            raise HTTPException(
+                status_code=409,
+                detail="لا يمكن حذف قسم مرتبط بمنتجات أو أقسام فرعية",
+            )
+        result = await _execute_db_query(
+            supabase_admin.table("product_types")
+            .delete()
+            .eq("id", product_type_id)
+        )
+        if not result.data:
+            raise HTTPException(status_code=404, detail="القسم الرئيسي غير موجود")
+        return {"status": "success"}
+    except HTTPException:
+        raise
+    except Exception as error:
+        if getattr(error, "code", None) == "23503":
+            raise HTTPException(
+                status_code=409,
+                detail="لا يمكن حذف قسم مرتبط بمنتجات أو أقسام فرعية",
+            ) from error
+        store_member_logger.exception("Failed to delete product type")
+        raise HTTPException(status_code=503, detail="تعذر حذف القسم الرئيسي") from error
+
+
+@app.post("/api/product-subcategories", status_code=201)
+async def create_product_subcategory(
+    payload: ProductSubcategoryMutation,
+    access: StoreAccess = Depends(require_store_owner),
+):
+    values = _validated_subcategory_fields(payload)
+    parent = await _execute_db_query(
+        supabase_admin.table("product_types")
+        .select("id, is_active")
+        .eq("id", values["product_type_id"])
+        .limit(1)
+    )
+    if not parent.data or parent.data[0].get("is_active") is not True:
+        raise HTTPException(
+            status_code=422,
+            detail="يجب اختيار قسم رئيسي نشط",
+        )
+    if payload.id is not None:
+        try:
+            values["id"] = str(UUID(payload.id))
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail="معرّف القسم الفرعي غير صالح") from error
+    try:
+        if "id" in values:
+            existing = await _execute_db_query(
+                supabase_admin.table("product_subcategories")
+                .select("id, product_type_id, code, name_ar, is_active, created_at")
+                .eq("id", values["id"])
+                .limit(1)
+            )
+            if existing.data:
+                row = existing.data[0]
+                if all(row.get(key) == value for key, value in values.items()):
+                    return {"status": "success", "data": row}
+                raise HTTPException(status_code=409, detail="معرّف القسم الفرعي مستخدم")
+        result = await _execute_db_query(
+            supabase_admin.table("product_subcategories").insert(values)
+        )
+        if not result.data:
+            raise HTTPException(status_code=503, detail="تعذر إنشاء القسم الفرعي")
+        return {"status": "success", "data": result.data[0]}
+    except HTTPException:
+        raise
+    except Exception as error:
+        if getattr(error, "code", None) == "23505":
+            raise HTTPException(
+                status_code=409,
+                detail="كود القسم الفرعي مستخدم ضمن القسم الرئيسي",
+            ) from error
+        store_member_logger.exception("Failed to create product subcategory")
+        raise HTTPException(status_code=503, detail="تعذر إنشاء القسم الفرعي") from error
+
+
+@app.put("/api/product-subcategories/{subcategory_id}")
+async def update_product_subcategory(
+    subcategory_id: str,
+    payload: ProductSubcategoryMutation,
+    access: StoreAccess = Depends(require_store_owner),
+):
+    try:
+        normalized_id = str(UUID(subcategory_id))
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail="معرّف القسم الفرعي غير صالح") from error
+    values = _validated_subcategory_fields(payload)
+    existing = await _execute_db_query(
+        supabase_admin.table("product_subcategories")
+        .select("id, product_type_id, code")
+        .eq("id", normalized_id)
+        .limit(1)
+    )
+    if not existing.data:
+        raise HTTPException(status_code=404, detail="القسم الفرعي غير موجود")
+    current_subcategory = existing.data[0]
+    if int(current_subcategory["product_type_id"]) != values["product_type_id"]:
+        raise HTTPException(
+            status_code=409,
+            detail="لا يمكن نقل القسم الفرعي إلى قسم رئيسي آخر",
+        )
+    if current_subcategory.get("code") != values["code"]:
+        products = await _execute_db_query(
+            supabase_admin.table("products")
+            .select("id")
+            .eq("subcategory_id", normalized_id)
+            .limit(1)
+        )
+        if products.data:
+            raise HTTPException(
+                status_code=409,
+                detail="لا يمكن تغيير كود قسم مرتبط بمنتجات",
+            )
+    parent = await _execute_db_query(
+        supabase_admin.table("product_types")
+        .select("id, is_active")
+        .eq("id", values["product_type_id"])
+        .limit(1)
+    )
+    if not parent.data or parent.data[0].get("is_active") is not True:
+        raise HTTPException(status_code=422, detail="يجب اختيار قسم رئيسي نشط")
+    try:
+        result = await _execute_db_query(
+            supabase_admin.table("product_subcategories")
+            .update(values)
+            .eq("id", normalized_id)
+        )
+        if not result.data:
+            raise HTTPException(status_code=404, detail="القسم الفرعي غير موجود")
+        return {"status": "success", "data": result.data[0]}
+    except HTTPException:
+        raise
+    except Exception as error:
+        if getattr(error, "code", None) == "23505":
+            raise HTTPException(
+                status_code=409,
+                detail="كود القسم الفرعي مستخدم ضمن القسم الرئيسي",
+            ) from error
+        store_member_logger.exception("Failed to update product subcategory")
+        raise HTTPException(status_code=503, detail="تعذر تعديل القسم الفرعي") from error
+
+
+@app.delete("/api/product-subcategories/{subcategory_id}")
+async def delete_product_subcategory(
+    subcategory_id: str,
+    access: StoreAccess = Depends(require_store_owner),
+):
+    try:
+        normalized_id = str(UUID(subcategory_id))
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail="معرّف القسم الفرعي غير صالح") from error
+    try:
+        product = await _execute_db_query(
+            supabase_admin.table("products")
+            .select("id")
+            .eq("subcategory_id", normalized_id)
+            .limit(1)
+        )
+        if product.data:
+            raise HTTPException(
+                status_code=409,
+                detail="لا يمكن حذف قسم فرعي مرتبط بمنتجات",
+            )
+        result = await _execute_db_query(
+            supabase_admin.table("product_subcategories")
+            .delete()
+            .eq("id", normalized_id)
+        )
+        if not result.data:
+            raise HTTPException(status_code=404, detail="القسم الفرعي غير موجود")
+        return {"status": "success"}
+    except HTTPException:
+        raise
+    except Exception as error:
+        if getattr(error, "code", None) == "23503":
+            raise HTTPException(
+                status_code=409,
+                detail="لا يمكن حذف قسم فرعي مرتبط بمنتجات",
+            ) from error
+        store_member_logger.exception("Failed to delete product subcategory")
+        raise HTTPException(status_code=503, detail="تعذر حذف القسم الفرعي") from error
+
+
 @app.post("/api/products/with-images")
 async def add_product_with_images(
     request: Request,
@@ -1475,12 +1946,27 @@ async def add_product_with_images(
                     detail="معرّف مزامنة المنتج غير صالح",
                 ) from error
 
-        model_number = str(form.get("model_number") or "").strip()
+        model_number = str(form.get("model_number") or "").strip().upper()
         name = str(form.get("name") or "").strip()
         if not model_number:
             raise HTTPException(status_code=400, detail="رقم الموديل مطلوب")
         if not name:
             raise HTTPException(status_code=400, detail="اسم المنتج مطلوب")
+        try:
+            requested_type_id = int(form.get("product_type_id"))
+        except (TypeError, ValueError) as error:
+            raise HTTPException(
+                status_code=422,
+                detail="يجب اختيار قسم رئيسي صالح",
+            ) from error
+        subcategory_id, product_type_id, measurement_mode = (
+            await _resolve_product_subcategory(
+                subcategory_id=form.get("subcategory_id"),
+                product_type_id=requested_type_id,
+                model_number=model_number,
+            )
+        )
+        product_type = "children" if measurement_mode == "age" else "women"
         retail_price = _parse_product_price(form.get("retail_price"), "سعر التجزئة")
         wholesale_price = (
             _parse_product_price(form.get("wholesale_price"), "سعر الجملة")
@@ -1488,7 +1974,6 @@ async def add_product_with_images(
             and form.get("wholesale_price") != "null"
             else None
         )
-        product_type = _parse_product_type(form.get("product_type"))
         (
             weight_kg_min,
             weight_kg_max,
@@ -1533,7 +2018,8 @@ async def add_product_with_images(
             "weight_kg_max": weight_kg_max,
             "age_min_months": age_min_months,
             "age_max_months": age_max_months,
-            "product_type_id": _PRODUCT_TYPE_IDS[product_type],
+            "product_type_id": product_type_id,
+            "subcategory_id": subcategory_id,
             "status": product_status,
             "manual_stock_deduction": manual_stock_deduction,
         }
@@ -1955,7 +2441,8 @@ def normalize_order_text(text: str) -> str:
 
 def _session_uses_child_age(session: dict) -> bool:
     return (
-        session.get("product_type_code") == "children"
+        session.get("measurement_mode") == "age"
+        or session.get("product_type_code") == "children"
         or session.get("product_type") == "children"
         or str(session.get("product_type_id") or "") == "2"
     )
@@ -2414,11 +2901,15 @@ async def start_whatsapp_product_order(
 ) -> dict:
     product = await _find_product_from_qr(
         barcode,
-        "id, owner_id, product_type_id, model_number, name, retail_price, manual_stock_deduction, product_variants(id, size_label, stock_qty, weight_kg_min, weight_kg_max, age_min_months, age_max_months)",
+        "id, owner_id, product_type_id, model_number, name, retail_price, "
+        "manual_stock_deduction, product_types!inner(code, measurement_mode), "
+        "product_variants(id, size_label, stock_qty, weight_kg_min, "
+        "weight_kg_max, age_min_months, age_max_months)",
     )
     if not product:
         return {"kind": "reply", "session_mode": "keep",
                 "text": "المنتج غير مسجل لدينا. أرسل صورة منتج آخر."}
+    product = _flatten_product_type(product)
     customers = await _execute_db_query(
         supabase_admin.table("orders").select("customer_name")
         .eq("owner_id", product["owner_id"]).eq("customer_phone", sender)
@@ -2427,6 +2918,8 @@ async def start_whatsapp_product_order(
     session = {
         "owner_id": product["owner_id"], "product_id": product["id"],
         "product_type_id": product.get("product_type_id", 1),
+        "product_type_code": product.get("product_type_code"),
+        "measurement_mode": product.get("measurement_mode"),
         "product_name": product["name"], "model_number": product["model_number"],
         "retail_price": product["retail_price"],
         "manual_stock_deduction": product.get("manual_stock_deduction", False),
@@ -2959,7 +3452,10 @@ async def _whatsapp_product_reply(session: dict, analysis: dict) -> str:
     result = await _execute_db_query(
         supabase_admin.table("products")
         .select(
-            "product_type_id, name, retail_price, product_variants(size_label, stock_qty, weight_kg_min, weight_kg_max, age_min_months, age_max_months)"
+            "product_type_id, name, retail_price, "
+            "product_types!inner(code, measurement_mode), "
+            "product_variants(size_label, stock_qty, weight_kg_min, "
+            "weight_kg_max, age_min_months, age_max_months)"
         )
         .eq("id", session["product_id"])
         .eq("owner_id", session["owner_id"])
@@ -2971,6 +3467,9 @@ async def _whatsapp_product_reply(session: dict, analysis: dict) -> str:
         return "لم أعد أجد هذا المنتج في قائمة التاجر. أرسل صورة منتج آخر لقراءة باركوده."
 
     product = result.data[0]
+    product = _flatten_product_type(product)
+    session["product_type_code"] = product.get("product_type_code")
+    session["measurement_mode"] = product.get("measurement_mode")
     if analysis["intent"] == "product_inquiry":
         if product.get("retail_price") is None:
             return f"اسم المنتج: {product['name']}. السعر غير مسجل؛ يرجى التواصل مع التاجر."
@@ -5514,7 +6013,7 @@ def get_product_full_details(
     try:
         product_query = (
             supabase_admin.table("products")
-            .select("*, product_variants(id, size_label, stock_qty, weight_kg_min, weight_kg_max, age_min_months, age_max_months), product_images(id, image_url, image_type)")
+            .select("*, product_types!inner(code, name_ar, measurement_mode), product_variants(id, size_label, stock_qty, weight_kg_min, weight_kg_max, age_min_months, age_max_months), product_images(id, image_url, image_type)")
             .eq("id", product_id)
             .eq("owner_id", user_id)
             .eq("client_sync_complete", True)
@@ -5528,6 +6027,7 @@ def get_product_full_details(
         product = prod_res.data
         product.pop("client_payload_hash", None)
         product.pop("client_sync_complete", None)
+        _flatten_product_type(product)
         return {"status": "success", "data": product}
     except HTTPException:
         raise
@@ -5550,7 +6050,7 @@ async def update_product(
         write_token = token
         form = await request.form()
 
-        model_number = form.get("model_number")
+        model_number = str(form.get("model_number") or "").strip().upper()
         name = form.get("name")
         retail_price_str = form.get("retail_price")
         wholesale_price_str = form.get("wholesale_price")
@@ -5569,7 +6069,7 @@ async def update_product(
             supabase_admin.table("products")
             .select(
                 "model_number, owner_id, status, manual_stock_deduction, "
-                "product_type_id, weight_kg_min, weight_kg_max, "
+                "product_type_id, subcategory_id, weight_kg_min, weight_kg_max, "
                 "age_min_months, age_max_months"
             )
             .eq("id", product_id)
@@ -5591,21 +6091,33 @@ async def update_product(
             current_type_id = int(current_product.get("product_type_id", 1))
         except (TypeError, ValueError):
             current_type_id = -1
-        current_type = next(
-            (
-                code for code, product_type_id in _PRODUCT_TYPE_IDS.items()
-                if product_type_id == current_type_id
-            ),
-            None,
-        )
-        if current_type is None:
-            raise HTTPException(status_code=409, detail="نوع المنتج الحالي غير صالح")
-        product_type = _parse_product_type(form.get("product_type"), current_type)
-        if product_type != current_type:
+        try:
+            requested_type_id = int(
+                form.get("product_type_id") or current_type_id
+            )
+        except (TypeError, ValueError) as error:
+            raise HTTPException(status_code=422, detail="القسم الرئيسي غير صالح") from error
+        if requested_type_id != current_type_id:
             raise HTTPException(
                 status_code=409,
                 detail="لا يمكن تغيير نوع المنتج بعد إنشائه؛ أنشئ منتجاً جديداً بالنوع المطلوب",
             )
+        current_subcategory_id = current_product.get("subcategory_id")
+        requested_subcategory_id = (
+            form.get("subcategory_id") or current_subcategory_id
+        )
+        subcategory_id, product_type_id, measurement_mode = (
+            await _resolve_product_subcategory(
+                subcategory_id=requested_subcategory_id,
+                product_type_id=requested_type_id,
+                model_number=model_number,
+                allow_inactive=(
+                    current_subcategory_id is not None
+                    and str(requested_subcategory_id) == str(current_subcategory_id)
+                ),
+            )
+        )
+        product_type = "children" if measurement_mode == "age" else "women"
         (
             weight_kg_min,
             weight_kg_max,
@@ -5684,6 +6196,8 @@ async def update_product(
             "weight_kg_max": weight_kg_max,
             "age_min_months": age_min_months,
             "age_max_months": age_max_months,
+            "product_type_id": product_type_id,
+            "subcategory_id": subcategory_id,
             "status": product_status,
             "manual_stock_deduction": manual_stock_deduction,
             "updated_at": datetime.now(timezone.utc).isoformat()
