@@ -133,6 +133,7 @@ async def _begin_product_write(product_id: str, user_id: str, token: str, new: b
         raise HTTPException(
             status_code=409,
             detail="المنتج غير متاح للتعديل أو توجد عملية أخرى قيد التنفيذ",
+            headers={"X-Product-Sync-Error": "RETRYABLE_BUSY"},
         )
 
 
@@ -716,6 +717,7 @@ async def _find_product_from_qr(
     query = (
         supabase_admin.table("products").select(columns)
         .eq("id", product_id).eq("status", "active")
+        .eq("client_sync_complete", True)
     )
     if owner_id is not None:
         query = query.eq("owner_id", owner_id)
@@ -947,6 +949,7 @@ def get_products(
                 "weight_kg_max, age_min_months, age_max_months)"
             )
             .eq("owner_id", user_id)
+            .eq("client_sync_complete", True)
             .order("created_at", desc=True)
             .order("id", desc=True)
         )
@@ -972,6 +975,9 @@ def get_products(
             query = query.range(page_offset, page_offset + limit)
         response = query.execute()
         products = response.data or []
+        for product in products:
+            product.pop("client_payload_hash", None)
+            product.pop("client_sync_complete", None)
         has_more = limit is not None and len(products) > limit
         if limit is not None:
             products = products[:limit]
@@ -1003,6 +1009,128 @@ def get_products(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="تعذر جلب المنتجات"
         )
+
+
+@app.get("/api/products/changes")
+def get_product_changes(
+    limit: int = 50,
+    after_updated_at: Optional[str] = None,
+    cursor_updated_at: Optional[str] = None,
+    cursor_id: Optional[str] = None,
+    user_id: str = Depends(require_store_permission("products.view")),
+):
+    try:
+        if not 1 <= limit <= 200:
+            raise HTTPException(
+                status_code=422,
+                detail="حجم صفحة تغييرات المنتجات غير صالح",
+            )
+        if (cursor_updated_at is None) != (cursor_id is None):
+            raise HTTPException(
+                status_code=422,
+                detail="مؤشر تغييرات المنتجات غير مكتمل",
+            )
+        if cursor_updated_at is not None and after_updated_at is not None:
+            raise HTTPException(
+                status_code=422,
+                detail="لا يمكن استخدام مؤشر الصفحة وبداية المزامنة معاً",
+            )
+
+        cursor_time = None
+        cursor_product_id = None
+        if cursor_updated_at is not None:
+            if len(cursor_updated_at) > 80:
+                raise HTTPException(
+                    status_code=422,
+                    detail="مؤشر تغييرات المنتجات غير صالح",
+                )
+            try:
+                parsed_cursor = datetime.fromisoformat(
+                    cursor_updated_at.replace("Z", "+00:00")
+                )
+                if parsed_cursor.tzinfo is None:
+                    raise ValueError("Cursor timestamp must include a timezone")
+                cursor_time = parsed_cursor.astimezone(timezone.utc).isoformat()
+                cursor_product_id = str(UUID(cursor_id))
+            except (TypeError, ValueError) as error:
+                raise HTTPException(
+                    status_code=422,
+                    detail="مؤشر تغييرات المنتجات غير صالح",
+                ) from error
+
+        after_time = None
+        if after_updated_at is not None:
+            if len(after_updated_at) > 80:
+                raise HTTPException(
+                    status_code=422,
+                    detail="بداية مزامنة المنتجات غير صالحة",
+                )
+            try:
+                parsed_after = datetime.fromisoformat(
+                    after_updated_at.replace("Z", "+00:00")
+                )
+                if parsed_after.tzinfo is None:
+                    raise ValueError("Sync timestamp must include a timezone")
+                after_time = parsed_after.astimezone(timezone.utc).isoformat()
+            except (TypeError, ValueError) as error:
+                raise HTTPException(
+                    status_code=422,
+                    detail="بداية مزامنة المنتجات غير صالحة",
+                ) from error
+
+        query = (
+            supabase_admin.table("products")
+            .select(
+                "*, product_variants(id, size_label, stock_qty, weight_kg_min, "
+                "weight_kg_max, age_min_months, age_max_months)"
+            )
+            .eq("owner_id", user_id)
+            .eq("client_sync_complete", True)
+            .order("updated_at")
+            .order("id")
+        )
+        if cursor_time is not None:
+            query = query.or_(
+                f"updated_at.gt.{cursor_time},"
+                f"and(updated_at.eq.{cursor_time},id.gt.{cursor_product_id})"
+            )
+        elif after_time is not None:
+            query = query.gt("updated_at", after_time)
+
+        response = query.range(0, limit).execute()
+        all_products = response.data or []
+        has_more = len(all_products) > limit
+        products = all_products[:limit]
+        for product in products:
+            product.pop("client_payload_hash", None)
+            product.pop("client_sync_complete", None)
+
+        next_cursor = None
+        if products:
+            last_product = products[-1]
+            updated_at = last_product.get("updated_at")
+            product_id = last_product.get("id")
+            if not isinstance(updated_at, str) or not product_id:
+                raise RuntimeError("Product change page is missing cursor fields")
+            next_cursor = {
+                "updated_at": updated_at,
+                "id": str(product_id),
+            }
+
+        return {
+            "status": "success",
+            "data": products,
+            "has_more": has_more,
+            "next_cursor": next_cursor,
+        }
+    except HTTPException:
+        raise
+    except Exception as error:
+        print("❌ Error fetching product changes:", repr(error))
+        raise HTTPException(
+            status_code=500,
+            detail="تعذر جلب تغييرات المنتجات",
+        ) from error
 
 # ==================== حفظ المنتج مع الصور والألوان ====================
 def _parse_boolean_form_value(value, default: bool) -> bool:
@@ -1300,6 +1428,33 @@ def _product_variants(
     return normalized
 
 
+def _product_create_payload_hash(
+    product_data: dict,
+    variants: list[dict],
+    image_hashes: list[str],
+) -> str:
+    payload = json.dumps(
+        {
+            "product": product_data,
+            "variants": variants,
+            "images": image_hashes,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+async def _hash_uploaded_product_images(images: list[Any]) -> list[str]:
+    image_hashes = []
+    for image in images:
+        image_bytes = await image.read()
+        image_hashes.append(hashlib.sha256(image_bytes).hexdigest())
+        await image.seek(0)
+    return image_hashes
+
+
 @app.post("/api/products/with-images")
 async def add_product_with_images(
     request: Request,
@@ -1309,6 +1464,16 @@ async def add_product_with_images(
     write_token = None
     try:
         form = await request.form()
+        supplied_product_id = form.get("product_id")
+        idempotent_upload = supplied_product_id is not None
+        if idempotent_upload:
+            try:
+                product_id = str(UUID(str(supplied_product_id).strip()))
+            except (TypeError, ValueError) as error:
+                raise HTTPException(
+                    status_code=422,
+                    detail="معرّف مزامنة المنتج غير صالح",
+                ) from error
 
         model_number = str(form.get("model_number") or "").strip()
         name = str(form.get("name") or "").strip()
@@ -1343,15 +1508,18 @@ async def add_product_with_images(
             variants_json,
             product_type,
         )
-        general_images = form.getlist("general_images")
-        if not any(hasattr(image, "filename") and image.filename for image in general_images):
+        general_images = [
+            image
+            for image in form.getlist("general_images")
+            if hasattr(image, "filename") and image.filename
+        ]
+        if not general_images:
             raise HTTPException(
                 status_code=400,
                 detail="يجب رفع صورة واحدة على الأقل قبل حفظ المنتج",
             )
         qr_code_value = _product_qr_value(product_id)
         await _check_uploaded_qr_images(form, qr_code_value)
-        model_number_font_size = await _store_model_number_font_size(user_id)
 
         prod_data = {
             "id": product_id,
@@ -1370,62 +1538,129 @@ async def add_product_with_images(
             "manual_stock_deduction": manual_stock_deduction,
         }
 
-        token = str(uuid4())
-        await _begin_product_write(product_id, user_id, token, new=True)
-        write_token = token
-        prod_res = await _execute_db_query(
-            supabase_admin.table("products")
-            .insert(prod_data)
-        )
-
-        if not prod_res.data:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="فشل إنشاء المنتج الأساسي في قاعدة البيانات"
+        payload_hash = None
+        resume_incomplete_upload = False
+        if idempotent_upload:
+            image_hashes = await _hash_uploaded_product_images(general_images)
+            payload_hash = _product_create_payload_hash(
+                prod_data,
+                product_variants,
+                image_hashes,
             )
+            existing_result = await _execute_db_query(
+                supabase_admin.table("products")
+                .select(
+                    "id, owner_id, client_payload_hash, client_sync_complete"
+                )
+                .eq("id", product_id)
+                .limit(1)
+            )
+            existing = existing_result.data[0] if existing_result.data else None
+            if existing is not None:
+                if existing.get("owner_id") != user_id:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="معرّف مزامنة المنتج مستخدم لطلب آخر.",
+                        headers={"X-Product-Sync-Error": "IDEMPOTENCY_CONFLICT"},
+                    )
+                if existing.get("client_payload_hash") != payload_hash:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="بيانات طلب مزامنة المنتج مختلفة عن الطلب الأصلي.",
+                        headers={"X-Product-Sync-Error": "IDEMPOTENCY_CONFLICT"},
+                    )
+                if existing.get("client_sync_complete") is True:
+                    return {
+                        "status": "success",
+                        "message": "تم حفظ المنتج والمقاسات والصور ودمج الباركود بنجاح",
+                        "product_id": product_id,
+                        "data": {
+                            "id": product_id,
+                            "owner_id": user_id,
+                            "model_number": model_number,
+                            "name": name,
+                            "status": product_status,
+                        },
+                    }
+                resume_incomplete_upload = True
 
-        if str(prod_res.data[0]["id"]) != product_id:
-            raise RuntimeError("Product insert returned an unexpected identifier")
-
-        for img in general_images:
-            if hasattr(img, "filename") and img.filename:
-                image_bytes = await img.read()
-
-                processed_bytes = await apply_qr_overlay(
-                    image_bytes,
-                    qr_code_value,
-                    model_number,
-                    model_number_font_size,
+        model_number_font_size = await _store_model_number_font_size(user_id)
+        token = str(uuid4())
+        await _begin_product_write(
+            product_id,
+            user_id,
+            token,
+            new=not resume_incomplete_upload,
+        )
+        write_token = token
+        if resume_incomplete_upload:
+            for table_name in ("product_images", "product_variants"):
+                await _execute_db_query(
+                    supabase_admin.table(table_name)
+                    .delete()
+                    .eq("product_id", product_id)
+                )
+        else:
+            insert_data = dict(prod_data)
+            if idempotent_upload:
+                insert_data["client_payload_hash"] = payload_hash
+                insert_data["client_sync_complete"] = False
+                insert_data["status"] = "draft"
+            prod_res = await _execute_db_query(
+                supabase_admin.table("products").insert(insert_data)
+            )
+            if not prod_res.data:
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail="فشل إنشاء المنتج الأساسي في قاعدة البيانات",
+                    headers={"X-Product-Sync-Error": "RETRYABLE_FAILURE"},
                 )
 
+            if str(prod_res.data[0]["id"]) != product_id:
+                raise RuntimeError("Product insert returned an unexpected identifier")
+
+        image_hashes = (
+            image_hashes if idempotent_upload else [None] * len(general_images)
+        )
+        for index, (img, image_hash) in enumerate(zip(general_images, image_hashes)):
+            image_bytes = await img.read()
+            processed_bytes = await apply_qr_overlay(
+                image_bytes,
+                qr_code_value,
+                model_number,
+                model_number_font_size,
+            )
+            if image_hash is not None:
+                file_name = f"gen_{index}_{image_hash[:24]}.jpg"
+            else:
                 file_name = (
                     f"gen_{os.urandom(4).hex()}_{os.path.basename(img.filename)}"
                 )
+            file_path = f"products/{product_id}/general/{file_name}"
 
-                file_path = (
-                    f"products/{product_id}/general/{file_name}"
-                )
+            await run_in_threadpool(
+                supabase_admin.storage.from_("product-images").upload,
+                file_path,
+                processed_bytes,
+                file_options={
+                    "content-type": "image/jpeg",
+                    **({"upsert": True} if idempotent_upload else {}),
+                },
+            )
 
-                await run_in_threadpool(
-                    supabase_admin.storage.from_("product-images").upload,
-                    file_path,
-                    processed_bytes,
-                    file_options={"content-type": "image/jpeg"},
-                )
+            public_url = (
+                supabase_admin.storage
+                .from_("product-images")
+                .get_public_url(file_path)
+            )
 
-                public_url = (
-                    supabase_admin.storage
-                    .from_("product-images")
-                    .get_public_url(file_path)
-                )
-
-                await _execute_db_query(
-                    supabase_admin.table("product_images").insert({
-                        "product_id": product_id,
-                        "image_url": public_url,
-                        "image_type": "general"
-                    })
-                )
+            await _execute_db_query(
+                supabase_admin.table("product_images").insert({
+                    "product_id": product_id,
+                    "image_url": public_url,
+                    "image_type": "general"
+                })
+            )
 
         for variant in product_variants:
             variant_res = await _execute_db_query(
@@ -1435,13 +1670,44 @@ async def add_product_with_images(
                 })
             )
             if not variant_res.data:
-                raise HTTPException(status_code=500, detail="تعذر حفظ مقاس المنتج ومخزونه")
+                raise HTTPException(
+                    status_code=500,
+                    detail="تعذر حفظ مقاس المنتج ومخزونه",
+                    headers={"X-Product-Sync-Error": "RETRYABLE_FAILURE"},
+                )
+
+        if idempotent_upload:
+            complete_result = await _execute_db_query(
+                supabase_admin.table("products")
+                .update({
+                    "client_sync_complete": True,
+                    "status": product_status,
+                })
+                .eq("id", product_id)
+                .eq("owner_id", user_id)
+                .eq("client_payload_hash", payload_hash)
+                .select("id")
+            )
+            if not complete_result.data:
+                raise HTTPException(
+                    status_code=500,
+                    detail="تعذر تأكيد اكتمال مزامنة المنتج",
+                    headers={"X-Product-Sync-Error": "RETRYABLE_FAILURE"},
+                )
+            response_data = {
+                **prod_data,
+                "client_sync_complete": True,
+            }
+        else:
+            response_data = prod_res.data[0]
+        response_data.pop("client_payload_hash", None)
+        response_data.pop("client_sync_complete", None)
 
         return {
             "status": "success",
             "message": "تم حفظ المنتج والمقاسات والصور ودمج الباركود بنجاح",
             "product_id": product_id,
-            "data": prod_res.data[0]
+            "data": response_data
         }
 
     except HTTPException:
@@ -1454,6 +1720,7 @@ async def add_product_with_images(
             raise HTTPException(
                 status_code=409,
                 detail="رقم الموديل مستخدم بالفعل، يرجى إدخال رقم آخر.",
+                headers={"X-Product-Sync-Error": "MODEL_NUMBER_CONFLICT"},
             ) from e
         if _is_unknown_product_type_error(e):
             raise HTTPException(
@@ -1465,7 +1732,8 @@ async def add_product_with_images(
             ) from e
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="تعذر إكمال حفظ المنتج وقد يكون حُفظ جزئياً؛ راجع القائمة قبل إعادة المحاولة"
+            detail="تعذر إكمال حفظ المنتج وقد يكون حُفظ جزئياً؛ راجع القائمة قبل إعادة المحاولة",
+            headers={"X-Product-Sync-Error": "RETRYABLE_FAILURE"},
         )
     finally:
         if write_token:
@@ -1504,12 +1772,10 @@ def get_product_images(
             supabase_admin.table("products")
             .select("id")
             .eq("owner_id", user_id)
+            .eq("client_sync_complete", True)
         )
-        products_query = (
-            products_query.eq("status", "archived")
-            if include_archived
-            else products_query.neq("status", "archived")
-        )
+        if not include_archived:
+            products_query = products_query.neq("status", "archived")
         if requested_product_ids is not None:
             products_query = products_query.in_("id", requested_product_ids)
         products_response = products_query.execute()
@@ -2698,6 +2964,7 @@ async def _whatsapp_product_reply(session: dict, analysis: dict) -> str:
         .eq("id", session["product_id"])
         .eq("owner_id", session["owner_id"])
         .eq("status", "active")
+        .eq("client_sync_complete", True)
         .limit(1)
     )
     if not result.data:
@@ -5250,6 +5517,7 @@ def get_product_full_details(
             .select("*, product_variants(id, size_label, stock_qty, weight_kg_min, weight_kg_max, age_min_months, age_max_months), product_images(id, image_url, image_type)")
             .eq("id", product_id)
             .eq("owner_id", user_id)
+            .eq("client_sync_complete", True)
         )
         if saleable_only:
             product_query = product_query.eq("status", "active")
@@ -5258,6 +5526,8 @@ def get_product_full_details(
             raise HTTPException(status_code=404, detail="المنتج غير موجود")
 
         product = prod_res.data
+        product.pop("client_payload_hash", None)
+        product.pop("client_sync_complete", None)
         return {"status": "success", "data": product}
     except HTTPException:
         raise
@@ -5304,6 +5574,7 @@ async def update_product(
             )
             .eq("id", product_id)
             .eq("owner_id", user_id)
+            .eq("client_sync_complete", True)
         )
 
         if not current_prod_res.data:
@@ -5392,6 +5663,7 @@ async def update_product(
             .select("product_variants(id, size_label, weight_kg_min, weight_kg_max, age_min_months, age_max_months)")
             .eq("id", product_id)
             .eq("owner_id", user_id)
+            .eq("client_sync_complete", True)
         )
         if not old_inventory_res.data:
             raise HTTPException(status_code=404, detail="المنتج غير موجود")
@@ -5421,6 +5693,7 @@ async def update_product(
             supabase_admin.table("products")
             .update(prod_data)
             .eq("id", product_id)
+            .eq("client_sync_complete", True)
         )
 
         if not update_res.data:
