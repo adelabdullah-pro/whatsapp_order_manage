@@ -9,8 +9,6 @@ httpx
 numpy<2.0.0
 opencv-python-headless==4.9.0.80
 reportlab
-email-validator
-python-multipart
 arabic-reshaper
 python-bidi
 firebase-admin
