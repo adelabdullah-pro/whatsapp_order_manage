@@ -902,6 +902,7 @@ def get_products(
     cursor_created_at: Optional[str] = None,
     cursor_id: Optional[str] = None,
     product_status: Optional[Literal["draft", "active", "archived"]] = None,
+    product_type_id: Optional[int] = None,
     user_id: str = Depends(require_store_permission("products.view")),
 ):
     try:
@@ -909,6 +910,11 @@ def get_products(
             raise HTTPException(
                 status_code=422,
                 detail="حدود صفحة المنتجات غير صالحة",
+            )
+        if product_type_id is not None and not 1 <= product_type_id <= 32767:
+            raise HTTPException(
+                status_code=422,
+                detail="معرّف القسم الرئيسي غير صالح",
             )
         if limit is None and offset:
             raise HTTPException(
@@ -958,6 +964,8 @@ def get_products(
             query = query.neq("status", "archived")
         else:
             query = query.eq("status", product_status)
+        if product_type_id is not None:
+            query = query.eq("product_type_id", product_type_id)
         search_term = (model_number or "").strip()[:100]
         if search_term:
             escaped_search = (
