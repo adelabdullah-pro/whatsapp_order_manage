@@ -1253,10 +1253,10 @@ def _validated_product_type_fields(payload: ProductTypeMutation) -> dict:
 def _validated_subcategory_fields(payload: ProductSubcategoryMutation) -> dict:
     code = payload.code.strip().upper()
     name_ar = payload.name_ar.strip()
-    if not re.fullmatch(r"[A-Z]+", code):
+    if not re.fullmatch(r"[A-Z]+(?:[0-9]+[A-Z]+)*", code):
         raise HTTPException(
             status_code=422,
-            detail="كود القسم الفرعي يجب أن يحتوي أحرفاً إنجليزية كبيرة فقط",
+            detail="كود القسم الفرعي يجب أن يبدأ وينتهي بحرف إنجليزي، والأرقام في الوسط فقط",
         )
     if not name_ar:
         raise HTTPException(status_code=422, detail="اسم القسم الفرعي مطلوب")
