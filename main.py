@@ -903,6 +903,7 @@ def get_products(
     cursor_id: Optional[str] = None,
     product_status: Optional[Literal["draft", "active", "archived"]] = None,
     product_type_id: Optional[int] = None,
+    subcategory_id: Optional[str] = None,
     user_id: str = Depends(require_store_permission("products.view")),
 ):
     try:
@@ -916,6 +917,15 @@ def get_products(
                 status_code=422,
                 detail="معرّف القسم الرئيسي غير صالح",
             )
+        normalized_subcategory_id = None
+        if subcategory_id is not None:
+            try:
+                normalized_subcategory_id = str(UUID(subcategory_id))
+            except (TypeError, ValueError) as error:
+                raise HTTPException(
+                    status_code=422,
+                    detail="معرّف القسم الفرعي غير صالح",
+                ) from error
         if limit is None and offset:
             raise HTTPException(
                 status_code=422,
@@ -966,6 +976,8 @@ def get_products(
             query = query.eq("status", product_status)
         if product_type_id is not None:
             query = query.eq("product_type_id", product_type_id)
+        if normalized_subcategory_id is not None:
+            query = query.eq("subcategory_id", normalized_subcategory_id)
         search_term = (model_number or "").strip()[:100]
         if search_term:
             escaped_search = (
