@@ -1571,12 +1571,13 @@ def _product_variants(
                 variant.get("age_min_months"),
                 variant.get("age_max_months"),
             )
-        identity = (
-            "variant", label, str(weight_min), str(weight_max),
-            str(age_min), str(age_max),
-        )
+        identity = label.lower()
         if identity in seen:
-            raise HTTPException(status_code=400, detail="لا يمكن تكرار مقاس المنتج")
+            raise HTTPException(
+                status_code=400,
+                detail="لا يمكن تكرار اسم المقاس حتى عند اختلاف الوزن أو العمر",
+                headers={"X-Product-Sync-Error": "DUPLICATE_VARIANT_SIZE"},
+            )
         try:
             raw_quantity = variant.get("stock_qty", 0)
             if isinstance(raw_quantity, bool) or not re.fullmatch(r"\d+", str(raw_quantity)):
@@ -2045,7 +2046,6 @@ async def add_product_with_images(
         }
 
         payload_hash = None
-        resume_incomplete_upload = False
         if idempotent_upload:
             image_hashes = await _hash_uploaded_product_images(general_images)
             payload_hash = _product_create_payload_hash(
@@ -2088,32 +2088,36 @@ async def add_product_with_images(
                             "status": product_status,
                         },
                     }
-                resume_incomplete_upload = True
+                raise HTTPException(
+                    status_code=409,
+                    detail="توجد محاولة قديمة غير مكتملة؛ بقي المنتج محفوظاً محلياً ويحتاج مراجعة.",
+                    headers={"X-Product-Sync-Error": "IDEMPOTENCY_CONFLICT"},
+                )
 
         model_number_font_size = await _store_model_number_font_size(user_id)
-        token = str(uuid4())
-        await _begin_product_write(
-            product_id,
-            user_id,
-            token,
-            new=not resume_incomplete_upload,
-        )
-        write_token = token
-        if resume_incomplete_upload:
-            for table_name in ("product_images", "product_variants"):
-                await _execute_db_query(
-                    supabase_admin.table(table_name)
-                    .delete()
-                    .eq("product_id", product_id)
+        attempt_id = None
+        if idempotent_upload:
+            attempt_id = str(uuid4())
+            attempt_result = await _execute_db_query(
+                supabase_admin.table("product_sync_staging").insert({
+                    "attempt_id": attempt_id,
+                    "product_id": product_id,
+                    "owner_id": user_id,
+                    "payload_hash": payload_hash,
+                })
+            )
+            if not attempt_result.data:
+                raise HTTPException(
+                    status_code=503,
+                    detail="تعذر تجهيز رفع المنتج؛ بقيت البيانات محفوظة محلياً.",
+                    headers={"X-Product-Sync-Error": "RETRYABLE_FAILURE"},
                 )
         else:
-            insert_data = dict(prod_data)
-            if idempotent_upload:
-                insert_data["client_payload_hash"] = payload_hash
-                insert_data["client_sync_complete"] = False
-                insert_data["status"] = "draft"
+            token = str(uuid4())
+            await _begin_product_write(product_id, user_id, token, new=True)
+            write_token = token
             prod_res = await _execute_db_query(
-                supabase_admin.table("products").insert(insert_data)
+                supabase_admin.table("products").insert(prod_data)
             )
             if not prod_res.data:
                 raise HTTPException(
@@ -2128,6 +2132,7 @@ async def add_product_with_images(
         image_hashes = (
             image_hashes if idempotent_upload else [None] * len(general_images)
         )
+        staged_images = []
         for index, (img, image_hash) in enumerate(zip(general_images, image_hashes)):
             image_bytes = await img.read()
             processed_bytes = await apply_qr_overlay(
@@ -2142,7 +2147,11 @@ async def add_product_with_images(
                 file_name = (
                     f"gen_{os.urandom(4).hex()}_{os.path.basename(img.filename)}"
                 )
-            file_path = f"products/{product_id}/general/{file_name}"
+            file_path = (
+                f"products/{product_id}/sync/{attempt_id}/{file_name}"
+                if idempotent_upload
+                else f"products/{product_id}/general/{file_name}"
+            )
 
             await run_in_threadpool(
                 supabase_admin.storage.from_("product-images").upload,
@@ -2150,7 +2159,6 @@ async def add_product_with_images(
                 processed_bytes,
                 file_options={
                     "content-type": "image/jpeg",
-                    **({"upsert": True} if idempotent_upload else {}),
                 },
             )
 
@@ -2160,44 +2168,49 @@ async def add_product_with_images(
                 .get_public_url(file_path)
             )
 
-            await _execute_db_query(
-                supabase_admin.table("product_images").insert({
-                    "product_id": product_id,
-                    "image_url": public_url,
-                    "image_type": "general"
-                })
-            )
-
-        for variant in product_variants:
-            variant_res = await _execute_db_query(
-                supabase_admin.table("product_variants").insert({
-                    "product_id": product_id,
-                    **variant,
-                })
-            )
-            if not variant_res.data:
-                raise HTTPException(
-                    status_code=500,
-                    detail="تعذر حفظ مقاس المنتج ومخزونه",
-                    headers={"X-Product-Sync-Error": "RETRYABLE_FAILURE"},
+            if idempotent_upload:
+                staged_images.append({"path": file_path, "url": public_url})
+            else:
+                await _execute_db_query(
+                    supabase_admin.table("product_images").insert({
+                        "product_id": product_id,
+                        "image_url": public_url,
+                        "image_type": "general"
+                    })
                 )
 
         if idempotent_upload:
-            complete_result = await _execute_db_query(
-                supabase_admin.table("products")
-                .update({
-                    "client_sync_complete": True,
-                    "status": product_status,
+            commit_result = await _execute_db_query(
+                supabase_admin.rpc("commit_staged_product", {
+                    "p_attempt_id": attempt_id,
+                    "p_owner_id": user_id,
+                    "p_payload_hash": payload_hash,
+                    "p_product": prod_data,
+                    "p_variants": product_variants,
+                    "p_images": staged_images,
                 })
-                .eq("id", product_id)
-                .eq("owner_id", user_id)
-                .eq("client_payload_hash", payload_hash)
-                .select("id")
             )
-            if not complete_result.data:
+            outcome = (
+                commit_result.data.get("outcome")
+                if isinstance(commit_result.data, dict)
+                else None
+            )
+            if outcome in {"busy", "invalid_attempt"}:
                 raise HTTPException(
-                    status_code=500,
-                    detail="تعذر تأكيد اكتمال مزامنة المنتج",
+                    status_code=409,
+                    detail="عملية المنتج مشغولة مؤقتاً؛ أعد المحاولة.",
+                    headers={"X-Product-Sync-Error": "RETRYABLE_BUSY"},
+                )
+            if outcome == "conflict":
+                raise HTTPException(
+                    status_code=409,
+                    detail="تعارضت محاولة مزامنة المنتج مع بيانات موجودة.",
+                    headers={"X-Product-Sync-Error": "IDEMPOTENCY_CONFLICT"},
+                )
+            if outcome not in {"committed", "already_completed"}:
+                raise HTTPException(
+                    status_code=503,
+                    detail="تعذر تأكيد اكتمال مزامنة المنتج.",
                     headers={"X-Product-Sync-Error": "RETRYABLE_FAILURE"},
                 )
             response_data = {
@@ -2205,6 +2218,19 @@ async def add_product_with_images(
                 "client_sync_complete": True,
             }
         else:
+            for variant in product_variants:
+                variant_res = await _execute_db_query(
+                    supabase_admin.table("product_variants").insert({
+                        "product_id": product_id,
+                        **variant,
+                    })
+                )
+                if not variant_res.data:
+                    raise HTTPException(
+                        status_code=500,
+                        detail="تعذر حفظ مقاس المنتج ومخزونه",
+                        headers={"X-Product-Sync-Error": "RETRYABLE_FAILURE"},
+                    )
             response_data = prod_res.data[0]
         response_data.pop("client_payload_hash", None)
         response_data.pop("client_sync_complete", None)
@@ -2220,8 +2246,9 @@ async def add_product_with_images(
         raise
 
     except Exception as e:
-        # 🔍 طباعة الخطأ البرمجي الحقيقي بالكامل في لوحة تحكم Render Logs
-        print("🔥 DETAILED ADD PRODUCT ERROR:", repr(e))
+        store_member_logger.error(
+            "Product creation failed (%s)", type(e).__name__
+        )
         if _is_duplicate_model_number_error(e):
             raise HTTPException(
                 status_code=409,
