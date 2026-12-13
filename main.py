@@ -1510,14 +1510,17 @@ def _is_duplicate_model_number_error(error: Exception) -> bool:
     )
 
 
-def _is_unknown_product_type_error(error: Exception) -> bool:
+def _is_product_type_configuration_error(error: Exception) -> bool:
     error_code = str(getattr(error, "code", ""))
     error_text = " ".join(
         str(getattr(error, attribute, ""))
         for attribute in ("message", "details", "hint")
     )
     error_text = f"{error_text} {error!r}".lower()
-    return error_code == "23514" and "unknown_product_type" in error_text
+    return error_code == "23514" and any(
+        marker in error_text
+        for marker in ("unknown_product_type", "unsupported_product_type")
+    )
 
 
 def _parse_product_variants_json(value: str, product_type: str) -> list[dict]:
@@ -2255,13 +2258,17 @@ async def add_product_with_images(
                 detail="رقم الموديل مستخدم بالفعل، يرجى إدخال رقم آخر.",
                 headers={"X-Product-Sync-Error": "MODEL_NUMBER_CONFLICT"},
             ) from e
-        if _is_unknown_product_type_error(e):
+        if _is_product_type_configuration_error(e):
+            store_member_logger.error(
+                "Product creation rejected by product type configuration"
+            )
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail=(
                     "نوع المنتج غير مهيأ في النظام، لذلك لم يكتمل الحفظ. "
                     "راجع قائمة المنتجات قبل إعادة المحاولة، وتواصل مع الدعم."
                 ),
+                headers={"X-Product-Sync-Error": "PRODUCT_TYPE_CONFIGURATION"},
             ) from e
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
