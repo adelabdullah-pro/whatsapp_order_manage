@@ -1247,6 +1247,15 @@ class ProductSubcategoryMutation(BaseModel):
     is_active: bool = True
 
 
+def _require_direct_product_write(request: Request) -> None:
+    if request.headers.get("x-product-write-mode") != "direct":
+        raise HTTPException(
+            status_code=409,
+            detail="حدّث التطبيق لحفظ المنتجات والأقسام مباشرة إلى السحابة.",
+            headers={"X-Product-Write-Mode-Error": "DIRECT_WRITE_REQUIRED"},
+        )
+
+
 def _validated_product_type_fields(payload: ProductTypeMutation) -> dict:
     code = payload.code.strip().lower()
     name_ar = payload.name_ar.strip()
@@ -1668,9 +1677,11 @@ def get_product_categories(
 
 @app.post("/api/product-types", status_code=201)
 async def create_product_type(
+    request: Request,
     payload: ProductTypeMutation,
     access: StoreAccess = Depends(require_store_owner),
 ):
+    _require_direct_product_write(request)
     values = _validated_product_type_fields(payload)
     try:
         existing = await _execute_db_query(
@@ -1704,10 +1715,12 @@ async def create_product_type(
 
 @app.put("/api/product-types/{product_type_id}")
 async def update_product_type(
+    request: Request,
     product_type_id: int,
     payload: ProductTypeMutation,
     access: StoreAccess = Depends(require_store_owner),
 ):
+    _require_direct_product_write(request)
     values = _validated_product_type_fields(payload)
     if not 1 <= product_type_id <= 32767:
         raise HTTPException(status_code=422, detail="معرّف القسم الرئيسي غير صالح")
@@ -1747,9 +1760,11 @@ async def update_product_type(
 
 @app.delete("/api/product-types/{product_type_id}")
 async def delete_product_type(
+    request: Request,
     product_type_id: int,
     access: StoreAccess = Depends(require_store_owner),
 ):
+    _require_direct_product_write(request)
     if not 1 <= product_type_id <= 32767:
         raise HTTPException(status_code=422, detail="معرّف القسم الرئيسي غير صالح")
     try:
@@ -1792,9 +1807,11 @@ async def delete_product_type(
 
 @app.post("/api/product-subcategories", status_code=201)
 async def create_product_subcategory(
+    request: Request,
     payload: ProductSubcategoryMutation,
     access: StoreAccess = Depends(require_store_owner),
 ):
+    _require_direct_product_write(request)
     values = _validated_subcategory_fields(payload)
     parent = await _execute_db_query(
         supabase_admin.table("product_types")
@@ -1845,10 +1862,12 @@ async def create_product_subcategory(
 
 @app.put("/api/product-subcategories/{subcategory_id}")
 async def update_product_subcategory(
+    request: Request,
     subcategory_id: str,
     payload: ProductSubcategoryMutation,
     access: StoreAccess = Depends(require_store_owner),
 ):
+    _require_direct_product_write(request)
     try:
         normalized_id = str(UUID(subcategory_id))
     except ValueError as error:
@@ -1911,9 +1930,11 @@ async def update_product_subcategory(
 
 @app.delete("/api/product-subcategories/{subcategory_id}")
 async def delete_product_subcategory(
+    request: Request,
     subcategory_id: str,
     access: StoreAccess = Depends(require_store_owner),
 ):
+    _require_direct_product_write(request)
     try:
         normalized_id = str(UUID(subcategory_id))
     except ValueError as error:
@@ -1955,6 +1976,7 @@ async def add_product_with_images(
     request: Request,
     user_id: str = Depends(require_store_permission("products.create"))
 ):
+    _require_direct_product_write(request)
     product_id = str(uuid4())
     write_token = None
     try:
