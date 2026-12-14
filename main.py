@@ -1366,12 +1366,15 @@ async def _resolve_product_subcategory(
     if code and (
         not normalized_model_number.startswith(code)
         or not suffix
-        or not re.fullmatch(r"[0-9]+", suffix)
-        or int(suffix) <= 0
+        or not re.fullmatch(r"[-_]?[0-9]+(?:[-_][0-9]+)*", suffix)
+        or int(re.sub(r"[-_]", "", suffix)) <= 0
     ):
         raise HTTPException(
             status_code=422,
-            detail="رقم الموديل يجب أن يكون كود القسم متبوعاً برقم موجب",
+            detail=(
+                "رقم الموديل يجب أن يبدأ بكود القسم ويتبعه رقم موجب؛ "
+                "يمكن فصل أجزاء الرقم بـ - أو _"
+            ),
         )
     measurement_mode = parent.get("measurement_mode")
     if measurement_mode not in {"weight", "age"}:
