@@ -1271,13 +1271,22 @@ def _validated_product_type_fields(payload: ProductTypeMutation) -> dict:
     }
 
 
-def _validated_subcategory_fields(payload: ProductSubcategoryMutation) -> dict:
+def _validated_subcategory_fields(
+    payload: ProductSubcategoryMutation,
+    *,
+    allow_empty_code: bool = False,
+) -> dict:
     code = payload.code.strip().upper()
     name_ar = payload.name_ar.strip()
-    if not re.fullmatch(r"[A-Z]+(?:[0-9]+[A-Z]+)*", code):
+    if (not code and not allow_empty_code) or (
+        code and not re.fullmatch(r"[A-Z]+(?:[0-9]+[A-Z]+)*", code)
+    ):
         raise HTTPException(
             status_code=422,
-            detail="كود القسم الفرعي يجب أن يبدأ وينتهي بحرف إنجليزي، والأرقام في الوسط فقط",
+            detail=(
+                "كود القسم الفرعي يجب أن يبدأ وينتهي بحرف إنجليزي، "
+                "والأرقام في الوسط فقط"
+            ),
         )
     if not name_ar:
         raise HTTPException(status_code=422, detail="اسم القسم الفرعي مطلوب")
@@ -1353,12 +1362,13 @@ async def _resolve_product_subcategory(
     normalized_model_number = model_number.strip().upper()
     if len(normalized_model_number) > 100:
         raise HTTPException(status_code=422, detail="رقم الموديل طويل جداً")
-    suffix = (
-        normalized_model_number[len(code):]
-        if code and normalized_model_number.startswith(code)
-        else ""
-    )
-    if not suffix or not re.fullmatch(r"[0-9]+", suffix) or int(suffix) <= 0:
+    suffix = normalized_model_number[len(code):] if code else ""
+    if code and (
+        not normalized_model_number.startswith(code)
+        or not suffix
+        or not re.fullmatch(r"[0-9]+", suffix)
+        or int(suffix) <= 0
+    ):
         raise HTTPException(
             status_code=422,
             detail="رقم الموديل يجب أن يكون كود القسم متبوعاً برقم موجب",
@@ -1812,7 +1822,7 @@ async def create_product_subcategory(
     access: StoreAccess = Depends(require_store_owner),
 ):
     _require_direct_product_write(request)
-    values = _validated_subcategory_fields(payload)
+    values = _validated_subcategory_fields(payload, allow_empty_code=True)
     parent = await _execute_db_query(
         supabase_admin.table("product_types")
         .select("id, is_active")
@@ -1872,7 +1882,6 @@ async def update_product_subcategory(
         normalized_id = str(UUID(subcategory_id))
     except ValueError as error:
         raise HTTPException(status_code=422, detail="معرّف القسم الفرعي غير صالح") from error
-    values = _validated_subcategory_fields(payload)
     existing = await _execute_db_query(
         supabase_admin.table("product_subcategories")
         .select("id, product_type_id, code")
@@ -1882,6 +1891,10 @@ async def update_product_subcategory(
     if not existing.data:
         raise HTTPException(status_code=404, detail="القسم الفرعي غير موجود")
     current_subcategory = existing.data[0]
+    values = _validated_subcategory_fields(
+        payload,
+        allow_empty_code=not str(current_subcategory.get("code") or "").strip(),
+    )
     if int(current_subcategory["product_type_id"]) != values["product_type_id"]:
         raise HTTPException(
             status_code=409,
