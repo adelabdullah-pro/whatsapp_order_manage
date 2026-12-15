@@ -183,6 +183,7 @@ STORE_PERMISSION_LABELS = {
     "pos.sell": "إتمام البيع",
     "products.view": "عرض المنتجات",
     "products.create": "إضافة المنتجات",
+    "products.import": "استيراد المنتجات",
     "products.edit": "تعديل المنتجات",
     "products.archive": "أرشفة المنتجات",
     "settings.view": "عرض إعدادات المتجر",
