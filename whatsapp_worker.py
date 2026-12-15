@@ -80,6 +80,11 @@ def _pending_product_orders(session: dict) -> list:
         or not item["session"].get("product_id")
         or not isinstance(item.get("text"), str)
         or not item["text"]
+        or "interactive" in item
+        and (
+            not isinstance(item["interactive"], dict)
+            or item["interactive"].get("type") != "list"
+        )
         for item in pending
     ):
         raise RuntimeError("Invalid pending WhatsApp product orders")
@@ -124,8 +129,22 @@ def _continue_pending_product(action: dict, session: dict) -> dict:
         next_session.pop("pending_product_orders", None)
     continuation = f"المنتج التالي: {next_session.get('product_name') or 'المنتج المحدد'}. {next_text}"
     if action.get("kind") == "order":
-        return {**action, "session_mode": "set", "next_session": next_session,
-                "next_text": continuation}
+        result = {
+            **action, "session_mode": "set", "next_session": next_session,
+            "next_text": continuation,
+        }
+        if isinstance(pending[0].get("interactive"), dict):
+            result["next_interactive"] = pending[0]["interactive"]
+        return result
+    if action.get("session_mode") == "clear" and isinstance(
+        pending[0].get("interactive"), dict
+    ):
+        return {
+            "kind": "interactive", "session_mode": "set",
+            "session": next_session,
+            "interactive": pending[0]["interactive"],
+            "text_before_interactive": f"{action['text']}\n\n{continuation}",
+        }
     return {**action, "session_mode": "set", "session": next_session,
             "text": action["text"] + "\n\n" + continuation}
 
@@ -161,6 +180,17 @@ async def plan_message(
         )
         if not session.get("product_id"):
             return action
+        if action.get("kind") == "interactive":
+            updated = dict(session)
+            updated["pending_product_orders"] = pending + [{
+                "session": action["session"],
+                "text": action["interactive"]["body"]["text"],
+                "interactive": action["interactive"],
+            }]
+            return reply(
+                "حفظت صورة المنتج في الانتظار. لنكمل المنتج الحالي أولاً.",
+                session_mode="set", session=updated,
+            )
         if action.get("kind") == "order":
             return {
                 **action, "session_mode": "set", "next_session": session,
@@ -195,6 +225,13 @@ async def plan_message(
             )
         action = await main.process_whatsapp_text(sender, session, incoming_text)
         return _continue_pending_product(action, session)
+
+    if message.get("type") == "interactive":
+        action = main.process_whatsapp_interactive_reply(
+        session, message.get("interactive")
+        )
+        return _continue_pending_product(action, session)
+
     return {"kind": "ignore", "session_mode": "keep"}
 
 
@@ -210,6 +247,18 @@ async def deliver_outbox(job: dict, client: httpx.AsyncClient) -> None:
                 },
             )
             response.raise_for_status()
+            if job.get("interactive_payload"):
+                interactive_response = await client.post(
+                    f"https://graph.facebook.com/v19.0/{main.PHONE_NUMBER_ID}/messages",
+                    headers={"Authorization": f"Bearer {main.WHATSAPP_TOKEN}"},
+                    json={
+                        "messaging_product": "whatsapp",
+                        "to": job["sender_phone"],
+                        "type": "interactive",
+                        "interactive": job["interactive_payload"],
+                    },
+                )
+                interactive_response.raise_for_status()
             if job.get("forward_media_id"):
                 marked = await rpc("mark_whatsapp_outbox_notified", {
                     "p_message_id": job["message_id"],
@@ -222,6 +271,19 @@ async def deliver_outbox(job: dict, client: httpx.AsyncClient) -> None:
                 client, job["forward_phone"], job["forward_media_id"],
                 job["sender_phone"],
             )
+        return
+    if job["kind"] == "interactive":
+        response = await client.post(
+            f"https://graph.facebook.com/v19.0/{main.PHONE_NUMBER_ID}/messages",
+            headers={"Authorization": f"Bearer {main.WHATSAPP_TOKEN}"},
+            json={
+                "messaging_product": "whatsapp",
+                "to": job["sender_phone"],
+                "type": "interactive",
+                "interactive": job["interactive_payload"],
+            },
+        )
+        response.raise_for_status()
         return
     if job["kind"] == "document":
         invoice_data = await run_in_threadpool(
@@ -299,7 +361,12 @@ async def process_claim(
             action = await plan_message(job, client, image_slots)
             if lost.is_set():
                 raise RuntimeError("Processing lease lost")
-            completed = await rpc("finish_whatsapp_message", {**params, "p_action": action})
+            finish_rpc = (
+                "finish_whatsapp_action"
+                if action.get("kind") in {"interactive", "order"}
+                else "finish_whatsapp_message"
+            )
+            completed = await rpc(finish_rpc, {**params, "p_action": action})
         else:
             renewed = await rpc("renew_whatsapp_outbox_lease", params)
             if renewed is not True or lost.is_set():
@@ -351,7 +418,11 @@ async def run_worker() -> None:
         raise RuntimeError("WhatsApp worker requires WHATSAPP_TOKEN and PHONE_NUMBER_ID")
     for table, field in (
         ("whatsapp_inbox", "sequence_id"),
-        ("whatsapp_outbox", "sequence_id, forward_media_id, forward_phone, customer_notified"),
+        (
+            "whatsapp_outbox",
+            "sequence_id, forward_media_id, forward_phone, customer_notified, "
+            "interactive_payload",
+        ),
         ("whatsapp_sessions", "sender_phone"),
         ("orders", "customer_weight_kg"),
         ("store_settings", "phone"),
