@@ -177,6 +177,7 @@ STORE_PERMISSION_LABELS = {
     "dashboard.view": "عرض لوحة التحكم",
     "reports.view": "عرض التقارير",
     "orders.view": "عرض الطلبات",
+    "orders.view_customer_phone": "عرض رقم جوال الزبون",
     "orders.change_status": "تغيير حالة الطلب",
     "orders.receive_basket": "تأكيد استلام السلة",
     "orders.update_payment": "تحديث حالة الدفع",
@@ -4245,7 +4246,12 @@ async def prepare_customer_invoice(owner_id: str, customer_phone: str):
 async def create_customer_invoice_endpoint(
     request_data: CustomerInvoiceRequest,
     user_id: str = Depends(require_store_permission("pos.sell")),
+    phone_owner_id: str = Depends(
+        require_store_permission("orders.view_customer_phone")
+    ),
 ):
+    if phone_owner_id != user_id:
+        raise HTTPException(status_code=403, detail="ليست لديك صلاحية عرض رقم جوال الزبون")
     try:
         customer_phone = request_data.customer_phone.strip()
         result = await prepare_customer_invoice(user_id, customer_phone)
@@ -4298,7 +4304,12 @@ async def create_customer_invoice_endpoint(
 def get_customer_invoice_pdf(
     invoice_id: str,
     user_id: str = Depends(require_store_permission("orders.view")),
+    phone_owner_id: str = Depends(
+        require_store_permission("orders.view_customer_phone")
+    ),
 ):
+    if phone_owner_id != user_id:
+        raise HTTPException(status_code=403, detail="ليست لديك صلاحية عرض رقم جوال الزبون")
     try:
         invoice_data = load_customer_invoice_pdf(invoice_id, user_id)
         if not invoice_data:
@@ -4734,6 +4745,19 @@ def _attach_order_item_images(items: List[dict]) -> None:
         )
 
 
+def _redact_customer_phone(order: dict) -> None:
+    if "customer_phone" in order:
+        order["customer_phone"] = None
+    baskets = order.get("customer_baskets")
+    if isinstance(baskets, dict):
+        if "customer_phone" in baskets:
+            baskets["customer_phone"] = None
+    elif isinstance(baskets, list):
+        for basket in baskets:
+            if isinstance(basket, dict) and "customer_phone" in basket:
+                basket["customer_phone"] = None
+
+
 # 1. جلب قائمة الطلبات مع إمكانية التصفية والبحث
 @app.get("/api/orders")
 def get_orders(
@@ -4745,10 +4769,16 @@ def get_orders(
     customer_phone: Optional[str] = None,
     order_id: Optional[str] = None,
     basket_id: Optional[str] = None,
+    access: StoreAccess = Depends(get_store_access),
 ):
     if limit < 1 or limit > 1000 or offset < 0:
         raise HTTPException(status_code=422, detail="Invalid pagination parameters")
-    
+    can_view_customer_phone = (
+        access.is_owner or "orders.view_customer_phone" in access.permissions
+    )
+    if customer_phone is not None and not can_view_customer_phone:
+        raise HTTPException(status_code=403, detail="ليست لديك صلاحية عرض رقم جوال الزبون")
+
     try:
         response = (
             supabase_admin.table("orders")
@@ -4776,10 +4806,9 @@ def get_orders(
                 .replace("%", "\\%")
                 .replace("_", "\\_")
             )
-            search_filter = (
-                f'customer_name.ilike."%{escaped_search}%",'
-                f'customer_phone.ilike."%{escaped_search}%"'
-            )
+            search_filter = f'customer_name.ilike."%{escaped_search}%"'
+            if can_view_customer_phone:
+                search_filter += f',customer_phone.ilike."%{escaped_search}%"'
 
         if status and status != "all":
             if status == "pending":
@@ -4804,6 +4833,9 @@ def get_orders(
         rows = query_res.data or []
         has_more = len(rows) > limit
         orders = rows[:limit]
+        if not can_view_customer_phone:
+            for order in orders:
+                _redact_customer_phone(order)
         order_items = [
             item
             for order in orders
@@ -4829,7 +4861,8 @@ def get_orders(
 @app.get("/api/orders/{order_id}")
 def get_order_details(
     order_id: str,
-    user_id: str = Depends(require_store_permission("orders.view"))
+    user_id: str = Depends(require_store_permission("orders.view")),
+    access: StoreAccess = Depends(get_store_access),
 ):
     try:
         # استخدام supabase_admin لتجاوز RLS
@@ -4845,6 +4878,8 @@ def get_order_details(
             raise HTTPException(status_code=404, detail="الطلب غير موجود")
             
         order_data = order_res.data[0]
+        if not access.is_owner and "orders.view_customer_phone" not in access.permissions:
+            _redact_customer_phone(order_data)
         
         items_res = (
             supabase_admin.table("order_items")
@@ -5234,6 +5269,7 @@ def create_manual_order(
 def get_customer_suggestions(
     query: str,
     user_id: str = Depends(require_store_permission("pos.sell")),
+    access: StoreAccess = Depends(get_store_access),
 ):
     search_term = query.strip()[:100]
     if not search_term:
@@ -5250,10 +5286,18 @@ def get_customer_suggestions(
         seen_names = set()
         offset = 0
         page_size = 1000
+        can_view_customer_phone = (
+            access.is_owner or "orders.view_customer_phone" in access.permissions
+        )
+        selected_fields = (
+            "customer_name, customer_phone"
+            if can_view_customer_phone
+            else "customer_name"
+        )
         while True:
             response = (
                 supabase_admin.table("customer_baskets")
-                .select("customer_name, customer_phone")
+                .select(selected_fields)
                 .eq("owner_id", user_id)
                 .ilike("customer_name", f"%{escaped_search}%")
                 .order("created_at", desc=True)
@@ -5273,7 +5317,11 @@ def get_customer_suggestions(
                 seen_names.add(normalized_name)
                 suggestions.append({
                     "customer_name": name,
-                    "customer_phone": row.get("customer_phone") or "",
+                    "customer_phone": (
+                        row.get("customer_phone") or ""
+                        if can_view_customer_phone
+                        else ""
+                    ),
                 })
             if len(rows) < page_size:
                 break
