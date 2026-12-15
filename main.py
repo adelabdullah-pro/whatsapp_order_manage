@@ -5037,10 +5037,54 @@ def get_orders(
     customer_phone: Optional[str] = None,
     order_id: Optional[str] = None,
     basket_id: Optional[str] = None,
+    created_after: Optional[str] = None,
+    created_before: Optional[str] = None,
     access: StoreAccess = Depends(get_store_access),
 ):
     if limit < 1 or limit > 1000 or offset < 0:
         raise HTTPException(status_code=422, detail="Invalid pagination parameters")
+    if created_before is not None and created_after is None:
+        raise HTTPException(
+            status_code=422,
+            detail="Order snapshot requires a lower time bound",
+        )
+    created_after_time = None
+    snapshot_time = None
+    try:
+        if created_after is not None:
+            if len(created_after) > 80:
+                raise ValueError("Invalid lower time bound")
+            created_after_time = datetime.fromisoformat(
+                created_after.replace("Z", "+00:00")
+            )
+            if created_after_time.tzinfo is None:
+                raise ValueError("Order sync timestamp must include a timezone")
+            created_after_time = created_after_time.astimezone(timezone.utc)
+        if created_before is not None:
+            if len(created_before) > 80:
+                raise ValueError("Invalid upper time bound")
+            snapshot_time = datetime.fromisoformat(
+                created_before.replace("Z", "+00:00")
+            )
+            if snapshot_time.tzinfo is None:
+                raise ValueError("Order snapshot timestamp must include a timezone")
+            snapshot_time = snapshot_time.astimezone(timezone.utc)
+        elif created_after_time is not None:
+            snapshot_time = datetime.now(timezone.utc)
+    except (AttributeError, TypeError, ValueError) as error:
+        raise HTTPException(
+            status_code=422,
+            detail="Order sync time range is invalid",
+        ) from error
+    if (
+        created_after_time is not None
+        and snapshot_time is not None
+        and created_after_time > snapshot_time
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail="Order sync time range is invalid",
+        )
     can_view_customer_phone = (
         access.is_owner or "orders.view_customer_phone" in access.permissions
     )
@@ -5063,6 +5107,14 @@ def get_orders(
             response = response.eq("id", order_id)
         if basket_id is not None:
             response = response.eq("basket_id", basket_id)
+        if created_after_time is not None:
+            response = response.gte(
+                "created_at", created_after_time.isoformat()
+            )
+        if snapshot_time is not None:
+            response = response.lte(
+                "created_at", snapshot_time.isoformat()
+            )
 
         search_term = (search or "").strip()[:100]
         pending_filter = "status.eq.pending,status.is.null"
@@ -5112,7 +5164,7 @@ def get_orders(
         ]
         _attach_order_item_images(order_items)
 
-        return {
+        result = {
             "status": "success",
             "count": len(orders),
             "data": orders,
@@ -5120,6 +5172,9 @@ def get_orders(
             "offset": offset,
             "limit": limit,
         }
+        if snapshot_time is not None:
+            result["snapshot_at"] = snapshot_time.isoformat()
+        return result
         
     except Exception as e:
         print("❌ Error fetching orders:", repr(e))
