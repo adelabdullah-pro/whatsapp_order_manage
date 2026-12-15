@@ -1566,6 +1566,11 @@ def _product_variants(
 ) -> list[dict]:
     if not isinstance(variants, list) or not all(isinstance(item, dict) for item in variants):
         raise HTTPException(status_code=400, detail="بيانات مقاسات المنتج غير صالحة")
+    if len(variants) > 10:
+        raise HTTPException(
+            status_code=400,
+            detail="يدعم الرد الآلي عشرة خيارات كحد أقصى لكل منتج",
+        )
     if not variants:
         variants = [{"size_label": "الافتراضي", "stock_qty": default_stock}]
     normalized = []
@@ -2052,6 +2057,10 @@ async def add_product_with_images(
             form.get("manual_stock_deduction"),
             default=False,
         )
+        show_stock_in_whatsapp = _parse_boolean_form_value(
+            form.get("show_stock_in_whatsapp"),
+            default=False,
+        )
 
         product_variants = _parse_product_variants_json(
             variants_json,
@@ -2086,6 +2095,7 @@ async def add_product_with_images(
             "subcategory_id": subcategory_id,
             "status": product_status,
             "manual_stock_deduction": manual_stock_deduction,
+            "show_stock_in_whatsapp": show_stock_in_whatsapp,
         }
 
         payload_hash = None
@@ -2422,6 +2432,27 @@ async def send_whatsapp_message(to_phone: str, text: str):
         except Exception as e:
             print("❌ Exception in send_whatsapp_message:", repr(e))
             return False
+
+
+async def send_whatsapp_interactive_message(
+    to_phone: str,
+    interactive: dict,
+) -> None:
+    if not WHATSAPP_TOKEN or not PHONE_NUMBER_ID:
+        raise RuntimeError("WhatsApp interactive messaging is not configured")
+    url = f"https://graph.facebook.com/v19.0/{PHONE_NUMBER_ID}/messages"
+    async with httpx.AsyncClient(timeout=30) as client:
+        response = await client.post(
+            url,
+            headers={"Authorization": f"Bearer {WHATSAPP_TOKEN}"},
+            json={
+                "messaging_product": "whatsapp",
+                "to": to_phone,
+                "type": "interactive",
+                "interactive": interactive,
+            },
+        )
+        response.raise_for_status()
 
 
 class WhatsAppForwardingConfigurationError(ValueError):
@@ -2989,6 +3020,171 @@ def advance_whatsapp_order_details(session: dict, text: str) -> dict:
     return advance_whatsapp_structured_order(session, extracted)
 
 
+WHATSAPP_LIST_MAX_ROWS = 10
+WHATSAPP_LIST_TITLE_MAX_LENGTH = 24
+WHATSAPP_LIST_DESCRIPTION_MAX_LENGTH = 72
+WHATSAPP_PRODUCT_GREETING = (
+    "متجر ومحل اسامه الصراحه للتجاره يرحب بكم،،الرجاء تحديد الخيار الذي تريد حجزه"
+)
+
+
+def _whatsapp_variant_row(
+    variant: dict,
+    index: int,
+    measurement_mode: str,
+    show_stock: bool,
+) -> tuple[dict, str] | None:
+    size_label = str(variant.get("size_label") or "").strip() or "الافتراضي"
+    title = "مقاس موحد" if size_label == "الافتراضي" else size_label
+    details = []
+    if measurement_mode == "weight":
+        minimum = variant.get("weight_kg_min")
+        maximum = variant.get("weight_kg_max")
+        if minimum is not None and maximum is not None:
+            details.append(f"الوزن {minimum}-{maximum} كغ")
+    elif measurement_mode == "age":
+        minimum = variant.get("age_min_months")
+        maximum = variant.get("age_max_months")
+        if minimum is not None and maximum is not None:
+            details.append(f"العمر {minimum}-{maximum} شهر")
+    stock = variant.get("stock_qty")
+    if show_stock:
+        details.append(f"المتوفر {stock} قطعة")
+    if len(title) > WHATSAPP_LIST_TITLE_MAX_LENGTH:
+        title = f"خيار {index}"
+        details.insert(0, f"المقاس {size_label}")
+    description = "، ".join(details)
+    if (
+        not isinstance(variant.get("id"), str)
+        or not variant["id"]
+        or len(title) > WHATSAPP_LIST_TITLE_MAX_LENGTH
+        or len(description) > WHATSAPP_LIST_DESCRIPTION_MAX_LENGTH
+    ):
+        return None
+    row = {"id": variant["id"], "title": title}
+    if description:
+        row["description"] = description
+    label = "، ".join(part for part in (title, description) if part)
+    return row, label
+
+
+def build_whatsapp_variant_menu(session: dict) -> tuple[dict, list[str], dict[str, str]] | None:
+    variants = session.get("product_variants")
+    if not isinstance(variants, list) or not variants:
+        return None
+    if len(variants) > WHATSAPP_LIST_MAX_ROWS:
+        return None
+    show_stock = session.get("show_stock_in_whatsapp") is True
+    mode = str(session.get("measurement_mode") or "weight")
+    rows = []
+    offered_variant_ids = []
+    variant_labels = {}
+    for variant in variants:
+        if not isinstance(variant, dict):
+            return None
+        stock = variant.get("stock_qty")
+        if type(stock) is not int or stock < 0:
+            return None
+        if stock == 0:
+            continue
+        row_and_label = _whatsapp_variant_row(
+            variant, len(rows) + 1, mode, show_stock
+        )
+        if row_and_label is None:
+            return None
+        row, label = row_and_label
+        rows.append(row)
+        offered_variant_ids.append(row["id"])
+        variant_labels[row["id"]] = label
+    if not rows:
+        return None
+    interactive = {
+        "type": "list",
+        "body": {"text": WHATSAPP_PRODUCT_GREETING},
+        "action": {
+            "button": "عرض الخيارات",
+            "sections": [{"title": "الخيارات المتاحة", "rows": rows}],
+        },
+    }
+    return interactive, offered_variant_ids, variant_labels
+
+
+def process_whatsapp_interactive_reply(session: dict, interactive: Any) -> dict:
+    if session.get("step") != "awaiting_variant" or not isinstance(interactive, dict):
+        return {
+            "kind": "reply", "session_mode": "keep",
+            "text": "لا يوجد خيار منتج بانتظار التحديد. أرسل صورة المنتج للبدء.",
+        }
+    interactive_type = interactive.get("type")
+    if interactive_type not in {"list_reply", "button_reply"}:
+        return {
+            "kind": "reply", "session_mode": "keep",
+            "text": "تعذر قراءة اختيارك. اختر أحد الخيارات من قائمة المنتج.",
+        }
+    selection = interactive.get(interactive_type)
+    variant_id = selection.get("id") if isinstance(selection, dict) else None
+    offered_ids = session.get("offered_variant_ids")
+    if not isinstance(variant_id, str) or not isinstance(offered_ids, list):
+        return {
+            "kind": "reply", "session_mode": "keep",
+            "text": "تعذر قراءة اختيارك. أرسل صورة المنتج لعرض الخيارات مجدداً.",
+        }
+    if variant_id not in offered_ids:
+        return {
+            "kind": "reply", "session_mode": "keep",
+            "text": "هذا الخيار غير موجود في القائمة الحالية. اختر خياراً معروضاً.",
+        }
+    variants = session.get("product_variants")
+    if not isinstance(variants, list):
+        raise RuntimeError("WhatsApp session is missing product variants")
+    variant = next(
+        (item for item in variants if isinstance(item, dict) and item.get("id") == variant_id),
+        None,
+    )
+    labels = session.get("variant_labels")
+    if variant is None or not isinstance(labels, dict) or variant_id not in labels:
+        raise RuntimeError("WhatsApp session contains an invalid selected variant")
+    stock = variant.get("stock_qty")
+    if type(stock) is not int or stock < 1:
+        return {
+            "kind": "reply", "session_mode": "clear",
+            "text": "نفد هذا الخيار بعد إرسال القائمة. أرسل صورة المنتج للتحقق من الخيارات المتاحة.",
+        }
+    next_session = dict(session)
+    next_session["variant_id"] = variant_id
+    next_session["size_label"] = variant.get("size_label")
+    next_session["selected_variant_snapshot"] = {
+        key: variant.get(key)
+        for key in (
+            "id", "size_label", "weight_kg_min", "weight_kg_max",
+            "age_min_months", "age_max_months",
+        )
+    }
+    next_session["selected_variant_stock_qty"] = stock
+    next_session["whatsapp_variant_selection"] = True
+    next_session["step"] = "awaiting_quantity"
+    next_session["awaiting_detail"] = "quantity"
+    next_session.pop("quantity", None)
+    return {
+        "kind": "reply", "session_mode": "set", "session": next_session,
+        "text": f"لقد اخترت {labels[variant_id]}\nكم قطعة تريد؟",
+    }
+
+
+def _parse_whatsapp_requested_quantity(text: str) -> int | None:
+    if text.lstrip().startswith(("-", "\u2212")):
+        return None
+    normalized = normalize_order_text(text)
+    match = re.fullmatch(
+        r"(\d+)(?:\s*(?:قطعة|قطع|حبة|حبات))?",
+        normalized,
+    )
+    if not match:
+        return None
+    quantity = int(match.group(1))
+    return quantity if 1 <= quantity <= 2147483647 else None
+
+
 async def start_whatsapp_product_order(
     sender: str, barcode: str, caption: str,
     conversation_history: Optional[list] = None,
@@ -2996,7 +3192,8 @@ async def start_whatsapp_product_order(
     product = await _find_product_from_qr(
         barcode,
         "id, owner_id, product_type_id, model_number, name, retail_price, "
-        "manual_stock_deduction, product_types!inner(code, measurement_mode), "
+        "manual_stock_deduction, show_stock_in_whatsapp, "
+        "product_types!inner(code, measurement_mode), "
         "product_variants(id, size_label, stock_qty, weight_kg_min, "
         "weight_kg_max, age_min_months, age_max_months)",
     )
@@ -3017,21 +3214,29 @@ async def start_whatsapp_product_order(
         "product_name": product["name"], "model_number": product["model_number"],
         "retail_price": product["retail_price"],
         "manual_stock_deduction": product.get("manual_stock_deduction", False),
+        "show_stock_in_whatsapp": product.get("show_stock_in_whatsapp") is True,
         "product_variants": product["product_variants"],
         "customer_name": customers.data[0].get("customer_name") if customers.data else None,
-        "step": "details",
+        "step": "awaiting_variant",
     }
     if conversation_history:
         session["conversation_history"] = conversation_history[-8:]
-    action = advance_whatsapp_order_details(session, caption)
-    if action.get("session_mode") == "set":
-        history = action["session"].get("conversation_history", [])
-        if caption:
-            history = history[-8:] + [{"role": "user", "content": caption}]
-        action["session"]["conversation_history"] = history[-9:] + [
-            {"role": "assistant", "content": action["text"]}
-        ]
-    return action
+    menu = build_whatsapp_variant_menu(session)
+    if menu is None:
+        message = (
+            "لا يمكن عرض خيارات هذا المنتج عبر الرد الآلي؛ "
+            "يرجى التواصل مع التاجر."
+            if len(session["product_variants"]) > WHATSAPP_LIST_MAX_ROWS
+            else "لا توجد خيارات متاحة لهذا المنتج حالياً. يرجى التواصل مع التاجر."
+        )
+        return {"kind": "reply", "session_mode": "keep", "text": message}
+    interactive, offered_ids, variant_labels = menu
+    session["offered_variant_ids"] = offered_ids
+    session["variant_labels"] = variant_labels
+    return {
+        "kind": "interactive", "session_mode": "set",
+        "session": session, "interactive": interactive,
+    }
 
 
 _WHATSAPP_ANALYSIS_SCHEMA = {
@@ -3678,6 +3883,46 @@ async def process_whatsapp_text(sender: str, session: dict, text: str) -> dict:
             "text": "لإلغاء حجز مسجل يرجى التواصل مع التاجر وتحديد رقم الحجز.",
         }
 
+    if session.get("step") == "awaiting_variant":
+        return {
+            "kind": "reply", "session_mode": "set", "session": session,
+            "text": "يرجى اختيار أحد الخيارات من القائمة المرسلة، أو أرسل «إلغاء».",
+        }
+
+    if session.get("step") == "awaiting_quantity":
+        quantity = _parse_whatsapp_requested_quantity(text)
+        if quantity is None:
+            return {
+                "kind": "reply", "session_mode": "set", "session": session,
+                "text": "أرسل عدد القطع رقماً صحيحاً أكبر من صفر لإكمال الحجز.",
+            }
+        stock = session.get("selected_variant_stock_qty")
+        if type(stock) is not int or stock < 1:
+            return {
+                "kind": "reply", "session_mode": "clear",
+                "text": "تعذر التحقق من توفر الخيار. أرسل صورة المنتج للتحقق مجدداً.",
+            }
+        if quantity > stock:
+            message = (
+                f"المتوفر من هذا الخيار {stock} قطعة فقط. أرسل كمية لا تتجاوز المتوفر."
+                if session.get("show_stock_in_whatsapp") is True
+                else "الكمية المطلوبة غير متاحة حالياً. أرسل عدداً أقل أو أرسل صورة المنتج للتحقق مجدداً."
+            )
+            return {
+                "kind": "reply", "session_mode": "set", "session": session,
+                "text": message,
+            }
+        next_session = dict(session)
+        next_session["quantity"] = quantity
+        next_session.pop("awaiting_detail", None)
+        if not next_session.get("customer_name"):
+            return _whatsapp_detail_question(next_session, "name")
+        next_session.pop("step", None)
+        next_session.pop("last_detail_question", None)
+        return {
+            "kind": "order", "session_mode": "clear", "session": next_session,
+        }
+
     if session.get("product_id"):
         return advance_whatsapp_order_details(session, text)
     return {
@@ -3907,8 +4152,13 @@ async def process_whatsapp_text(sender: str, session: dict, text: str) -> dict:
 
 
 def save_whatsapp_order(sender_phone: str, session: dict, message_id: str):
+    rpc_name = (
+        "create_whatsapp_variant_order"
+        if session.get("whatsapp_variant_selection") is True
+        else "create_whatsapp_order"
+    )
     result = supabase_admin.rpc(
-        "create_whatsapp_order",
+        rpc_name,
         {
             "p_message_id": message_id,
             "p_sender_phone": sender_phone,
@@ -4387,6 +4637,12 @@ async def receive_whatsapp_message(request: Request):
 
                     session = USER_SESSIONS.get(sender_phone, {})
                     if message.get("type") == "image":
+                        if session.get("product_id"):
+                            await send_whatsapp_message(
+                                sender_phone,
+                                "أكمل اختيار المنتج الحالي أو أرسل «إلغاء» قبل بدء منتج آخر.",
+                            )
+                            continue
                         image = message.get("image", {})
                         try:
                             barcode_value = await download_and_decode_whatsapp_image(image.get("id"))
@@ -4431,6 +4687,10 @@ async def receive_whatsapp_message(request: Request):
                             action = await process_whatsapp_text(
                                 sender_phone, session, incoming_text
                             )
+                    elif message.get("type") == "interactive":
+                        action = process_whatsapp_interactive_reply(
+                            session, message.get("interactive")
+                        )
                     else:
                         continue
 
@@ -4456,6 +4716,14 @@ async def receive_whatsapp_message(request: Request):
                                 sender_phone,
                                 "تعذر تجهيز الفاتورة حالياً. يرجى المحاولة لاحقاً.",
                             )
+                        continue
+
+                    if action["kind"] == "interactive":
+                        if action["session_mode"] == "set":
+                            USER_SESSIONS[sender_phone] = action["session"]
+                        await send_whatsapp_interactive_message(
+                            sender_phone, action["interactive"]
+                        )
                         continue
 
                     if action["session_mode"] == "set":
@@ -6210,6 +6478,7 @@ async def update_product(
             supabase_admin.table("products")
             .select(
                 "model_number, owner_id, status, manual_stock_deduction, "
+                "show_stock_in_whatsapp, "
                 "product_type_id, subcategory_id, weight_kg_min, weight_kg_max, "
                 "age_min_months, age_max_months"
             )
@@ -6268,6 +6537,10 @@ async def update_product(
         manual_stock_deduction = _parse_boolean_form_value(
             form.get("manual_stock_deduction"),
             default=current_prod_res.data[0].get("manual_stock_deduction", False),
+        )
+        show_stock_in_whatsapp = _parse_boolean_form_value(
+            form.get("show_stock_in_whatsapp"),
+            default=current_product.get("show_stock_in_whatsapp", False),
         )
 
         # 3. التحقق من أن رقم الموديل الجديد غير مستخدم لمنتج آخر لنفس التاجر
@@ -6341,6 +6614,7 @@ async def update_product(
             "subcategory_id": subcategory_id,
             "status": product_status,
             "manual_stock_deduction": manual_stock_deduction,
+            "show_stock_in_whatsapp": show_stock_in_whatsapp,
             "updated_at": datetime.now(timezone.utc).isoformat()
         }
 
