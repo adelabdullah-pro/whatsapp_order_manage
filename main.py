@@ -1289,7 +1289,7 @@ def _parse_optional_age_range(
     return minimum, maximum
 
 
-_PRODUCT_TYPE_IDS = {"women": 1, "children": 2}
+_PRODUCT_TYPE_IDS = {"women": 3, "child": 4}
 
 
 class ProductTypeMutation(BaseModel):
@@ -1450,7 +1450,7 @@ def _parse_product_type(value: Any, default: str = "women") -> str:
     if product_type == "weight":
         product_type = "women"
     elif product_type == "age":
-        product_type = "children"
+        product_type = "child"
     if product_type not in _PRODUCT_TYPE_IDS:
         raise HTTPException(status_code=400, detail="نوع المنتج غير صالح")
     return product_type
@@ -2093,7 +2093,7 @@ async def add_product_with_images(
                 model_number=model_number,
             )
         )
-        product_type = "children" if measurement_mode == "age" else "women"
+        product_type = "child" if measurement_mode == "age" else "women"
         retail_price = _parse_product_price(form.get("retail_price"), "سعر التجزئة")
         wholesale_price = (
             _parse_product_price(form.get("wholesale_price"), "سعر الجملة")
@@ -2625,8 +2625,8 @@ def normalize_order_text(text: str) -> str:
 def _session_uses_child_age(session: dict) -> bool:
     return (
         session.get("measurement_mode") == "age"
-        or session.get("product_type_code") == "children"
-        or session.get("product_type") == "children"
+        or session.get("product_type_code") == "child"
+        or session.get("product_type") == "child"
         or str(session.get("product_type_id") or "") == "2"
     )
 
@@ -6697,7 +6697,7 @@ async def update_product(
                 ),
             )
         )
-        product_type = "children" if measurement_mode == "age" else "women"
+        product_type = "child" if measurement_mode == "age" else "women"
         (
             weight_kg_min,
             weight_kg_max,
