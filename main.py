@@ -1,4 +1,5 @@
 import os
+import asyncio
 import json
 import base64
 import hashlib
@@ -45,6 +46,7 @@ from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.pdfgen import canvas
 from push_notifications import hash_push_token, send_new_order_notification
+from google_contacts import canonical_phone, fetch_google_contacts
 
 
 load_dotenv()
@@ -156,6 +158,10 @@ _durable_queue_setting = os.getenv("WHATSAPP_DURABLE_QUEUE_ENABLED", "false").st
 if _durable_queue_setting not in {"true", "false"}:
     raise RuntimeError("WHATSAPP_DURABLE_QUEUE_ENABLED must be true or false")
 WHATSAPP_DURABLE_QUEUE_ENABLED = _durable_queue_setting == "true"
+_contacts_setting = os.getenv("GOOGLE_CONTACTS_ENABLED", "false").strip().lower()
+if _contacts_setting not in {"true", "false"}:
+    raise RuntimeError("GOOGLE_CONTACTS_ENABLED must be true or false")
+GOOGLE_CONTACTS_ENABLED = _contacts_setting == "true"
 
 
 # ==================== نماذج البيانات ====================
@@ -455,6 +461,58 @@ async def require_store_owner_id(
     access: StoreAccess = Depends(require_store_owner),
 ) -> str:
     return access.owner_id
+
+
+@app.post("/api/google-contacts/sync")
+async def sync_google_contacts(
+    request: Request,
+    owner_id: str = Depends(require_store_owner_id),
+):
+    if not GOOGLE_CONTACTS_ENABLED:
+        raise HTTPException(status_code=503, detail="مزامنة جهات الاتصال غير مفعلة.")
+    body = bytearray()
+    async for chunk in request.stream():
+        body.extend(chunk)
+        if len(body) > 16384:
+            raise HTTPException(status_code=413, detail="حجم الطلب أكبر من المسموح.")
+    try:
+        payload = json.loads(body)
+    except (ValueError, UnicodeDecodeError) as error:
+        raise HTTPException(status_code=400, detail="طلب المزامنة غير صالح.") from error
+    token = payload.get("access_token") if isinstance(payload, dict) else None
+    if not isinstance(token, str) or not 1 <= len(token) <= 8192 or token.strip() != token:
+        raise HTTPException(status_code=400, detail="تفويض Google غير صالح.")
+    try:
+        generation = (await _execute_db_query(
+            supabase_admin.rpc("begin_merchant_contact_sync", {"p_owner_id": owner_id})
+        )).data
+        if type(generation) is not int or generation < 1:
+            raise RuntimeError("Invalid contact sync generation")
+        contacts, skipped = await asyncio.wait_for(fetch_google_contacts(token), timeout=90)
+        result = await _execute_db_query(supabase_admin.rpc(
+            "finish_merchant_contact_sync",
+            {"p_owner_id": owner_id, "p_generation": generation, "p_contacts": contacts},
+        ))
+        if result.data is False:
+            raise HTTPException(status_code=409, detail="بدأت مزامنة أحدث؛ أعد المحاولة.")
+        if result.data is not True:
+            raise RuntimeError("Invalid contact sync response")
+    except HTTPException:
+        raise
+    except httpx.HTTPStatusError as error:
+        if error.response.status_code in (401, 403):
+            raise HTTPException(status_code=401, detail="تعذر تفويض Google؛ أعد ربط الحساب.") from error
+        raise HTTPException(status_code=502, detail="تعذر جلب جهات الاتصال من Google.") from error
+    except (httpx.HTTPError, asyncio.TimeoutError) as error:
+        raise HTTPException(status_code=503, detail="تعذر الاتصال بـ Google؛ أعد المحاولة.") from error
+    except Exception as error:
+        logging.getLogger("uvicorn.error.google_contacts").error(
+            "Google contacts sync failed: %s", type(error).__name__
+        )
+        raise HTTPException(status_code=503, detail="تعذرت مزامنة جهات الاتصال.") from error
+    return {"status": "success", "synced": len(contacts) - sum(
+        contact["is_ambiguous"] for contact in contacts
+    ), "skipped": skipped}
 
 
 @app.middleware("http")
@@ -3201,11 +3259,23 @@ async def start_whatsapp_product_order(
         return {"kind": "reply", "session_mode": "keep",
                 "text": "المنتج غير مسجل لدينا. أرسل صورة منتج آخر."}
     product = _flatten_product_type(product)
-    customers = await _execute_db_query(
-        supabase_admin.table("orders").select("customer_name")
-        .eq("owner_id", product["owner_id"]).eq("customer_phone", sender)
-        .not_.eq("customer_name", "عميل واتساب").limit(1)
-    )
+    customer_name = None
+    if GOOGLE_CONTACTS_ENABLED:
+        phone = canonical_phone(sender, whatsapp=True)
+        if phone:
+            contacts = await _execute_db_query(
+                supabase_admin.table("merchant_contacts").select("display_name")
+                .eq("owner_id", product["owner_id"]).eq("phone", phone)
+                .eq("is_ambiguous", False).limit(1)
+            )
+            customer_name = contacts.data[0].get("display_name") if contacts.data else None
+    else:
+        customers = await _execute_db_query(
+            supabase_admin.table("orders").select("customer_name")
+            .eq("owner_id", product["owner_id"]).eq("customer_phone", sender)
+            .not_.eq("customer_name", "عميل واتساب").limit(1)
+        )
+        customer_name = customers.data[0].get("customer_name") if customers.data else None
     session = {
         "owner_id": product["owner_id"], "product_id": product["id"],
         "product_type_id": product.get("product_type_id", 1),
@@ -3216,7 +3286,7 @@ async def start_whatsapp_product_order(
         "manual_stock_deduction": product.get("manual_stock_deduction", False),
         "show_stock_in_whatsapp": product.get("show_stock_in_whatsapp") is True,
         "product_variants": product["product_variants"],
-        "customer_name": customers.data[0].get("customer_name") if customers.data else None,
+        "customer_name": customer_name,
         "step": "awaiting_variant",
     }
     if conversation_history:
@@ -5024,6 +5094,51 @@ def _redact_customer_phone(order: dict) -> None:
         for basket in baskets:
             if isinstance(basket, dict) and "customer_phone" in basket:
                 basket["customer_phone"] = None
+
+
+@app.get("/api/order-confirmation-notifications")
+def get_order_confirmation_notifications(
+    limit: int = 50,
+    offset: int = 0,
+    access: StoreAccess = Depends(get_store_access),
+):
+    if not access.is_owner:
+        raise HTTPException(
+            status_code=403,
+            detail="هذه الإشعارات متاحة لمالك المتجر فقط",
+        )
+    if limit < 1 or limit > 100 or offset < 0:
+        raise HTTPException(status_code=422, detail="Invalid pagination parameters")
+
+    try:
+        response = (
+            supabase_admin.table("whatsapp_order_confirmation_notifications")
+            .select(
+                "id,order_id,product_name,model_number,product_image_url,"
+                "customer_message_at,expires_at,status,last_error,attempts,created_at"
+            )
+            .eq("owner_id", access.owner_id)
+            .in_("status", ["awaiting_confirmation", "pending", "processing", "failed"])
+            .order("expires_at", desc=False)
+            .order("id", desc=False)
+            .range(offset, offset + limit)
+            .execute()
+        )
+        rows = response.data or []
+        return {
+            "status": "success",
+            "data": rows[:limit],
+            "has_more": len(rows) > limit,
+            "offset": offset,
+            "limit": limit,
+            "server_now": datetime.now(timezone.utc).isoformat(),
+        }
+    except Exception as error:
+        print("Error fetching order confirmation notifications:", repr(error))
+        raise HTTPException(
+            status_code=500,
+            detail="تعذر جلب إشعارات تأكيد الحجوزات",
+        ) from error
 
 
 # 1. جلب قائمة الطلبات مع إمكانية التصفية والبحث
