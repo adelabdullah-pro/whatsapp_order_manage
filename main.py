@@ -3892,8 +3892,10 @@ async def _whatsapp_order_status_reply(sender: str) -> str:
     if not result.data:
         return "لا أجد طلباً مسجلاً بهذا الرقم."
     status_labels = {
-        "new": "جديد", "pending": "قيد الانتظار", "processing": "قيد التجهيز",
-        "shipping": "قيد الشحن", "completed": "مكتمل", "received": "تم الاستلام",
+        "new": "تأكيد الحجز", "pending": "تأكيد الحجز", "processing": "مؤكد",
+        "shipping": "قيد الشحن", "completed": "تم الحجز",
+        "net_warehouse": "مخزن النت", "sorting_warehouse": "مخزن الفرزه",
+        "riyadah_warehouse": "مخزن الرياده", "received": "استلمها الزبون",
         "cancelled": "ملغي",
     }
     lines = []
@@ -3906,7 +3908,7 @@ async def _whatsapp_order_status_reply(sender: str) -> str:
         if manual and order.get("status") in {"new", "pending"}:
             label = "بانتظار تأكيد التاجر"
         elif manual and order.get("status") == "processing":
-            label = "أكد التاجر الحجز، وهو قيد التجهيز"
+            label = "الحجز مؤكد"
         lines.append(f"{str(order['id'])[:8]}: {label}")
     return "حالة آخر طلباتك المسجلة:\n" + "\n".join(lines)
 
@@ -4979,7 +4981,7 @@ async def download_and_decode_whatsapp_image(media_id: str) -> Optional[str]:
 
 # نماذج البيانات (Pydantic Models) للتحقق من المدخلات
 class OrderStatusUpdate(BaseModel):
-    new_status: str  # مثال: pending, processing, shipping, completed, cancelled
+    new_status: str  # مثال: pending, processing, completed, net_warehouse, cancelled
     cancellation_reason: Optional[str] = None
     notes: Optional[str] = None
 
