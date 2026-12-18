@@ -236,6 +236,18 @@ async def login(credentials: LoginSchema, http_response: Response):
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="تعذر إنشاء جلسة تسجيل الدخول"
         )
+    access_token = getattr(response.session, "access_token", None)
+    refresh_token = getattr(response.session, "refresh_token", None)
+    if (
+        not isinstance(access_token, str)
+        or not access_token.strip()
+        or not isinstance(refresh_token, str)
+        or not refresh_token.strip()
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="تعذر إنشاء جلسة مكتملة لتسجيل الدخول. حاول مجدداً.",
+        )
 
     try:
         membership = await run_in_threadpool(
@@ -254,8 +266,8 @@ async def login(credentials: LoginSchema, http_response: Response):
     return {
         "status": "success",
         "message": "تم تسجيل الدخول بنجاح",
-        "access_token": response.session.access_token,
-        "refresh_token": response.session.refresh_token,
+        "access_token": access_token,
+        "refresh_token": refresh_token,
         "user": {
             "id": response.user.id,
             "email": response.user.email
