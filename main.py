@@ -1488,6 +1488,20 @@ def _parse_product_status(value: Any) -> str:
     return value
 
 
+def _parse_product_material_type(value: Any) -> Optional[str]:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise HTTPException(status_code=422, detail="نوع الخامة يجب أن يكون نصاً")
+    material_type = value.strip()
+    if len(material_type) > 200:
+        raise HTTPException(
+            status_code=422,
+            detail="يجب ألا يتجاوز نوع الخامة 200 حرف",
+        )
+    return material_type or None
+
+
 def _has_form_value(value: Any) -> bool:
     return value is not None and bool(str(value).strip())
 
@@ -2122,6 +2136,7 @@ async def add_product_with_images(
 
         product_status = _parse_product_status(form.get("status", "draft"))
         description = form.get("description")
+        material_type = _parse_product_material_type(form.get("material_type"))
         variants_json = form.get("variants_json", "[]")
         manual_stock_deduction = _parse_boolean_form_value(
             form.get("manual_stock_deduction"),
@@ -2167,6 +2182,8 @@ async def add_product_with_images(
             "manual_stock_deduction": manual_stock_deduction,
             "show_stock_in_whatsapp": show_stock_in_whatsapp,
         }
+        if material_type is not None:
+            prod_data["material_type"] = material_type
 
         payload_hash = None
         if idempotent_upload:
@@ -6693,7 +6710,7 @@ async def update_product(
             supabase_admin.table("products")
             .select(
                 "model_number, owner_id, status, manual_stock_deduction, "
-                "show_stock_in_whatsapp, "
+                "show_stock_in_whatsapp, material_type, "
                 "product_type_id, subcategory_id, weight_kg_min, weight_kg_max, "
                 "age_min_months, age_max_months"
             )
@@ -6707,6 +6724,11 @@ async def update_product(
 
         old_model_number = current_prod_res.data[0]["model_number"]
         current_product = current_prod_res.data[0]
+        material_type = (
+            _parse_product_material_type(form.get("material_type"))
+            if "material_type" in form
+            else current_product.get("material_type")
+        )
         product_status = _parse_product_status(
             requested_product_status
             if requested_product_status is not None
@@ -6830,6 +6852,7 @@ async def update_product(
             "status": product_status,
             "manual_stock_deduction": manual_stock_deduction,
             "show_stock_in_whatsapp": show_stock_in_whatsapp,
+            "material_type": material_type,
             "updated_at": datetime.now(timezone.utc).isoformat()
         }
 
