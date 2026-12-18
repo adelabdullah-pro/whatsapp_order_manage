@@ -2572,7 +2572,10 @@ async def send_whatsapp_image(
         headers={"Authorization": f"Bearer {WHATSAPP_TOKEN}"},
         json={
             "messaging_product": "whatsapp", "to": to_phone, "type": "image",
-            "image": {"id": media_id, "caption": f"صورة منتج من العميل: {sender}"},
+            "image": {
+                "id": media_id,
+                "caption": f"صورة منتج أرسلها العميل.\nرقم العميل: {sender}",
+            },
         },
     )
     response.raise_for_status()
@@ -3094,7 +3097,8 @@ WHATSAPP_LIST_MAX_ROWS = 10
 WHATSAPP_LIST_TITLE_MAX_LENGTH = 24
 WHATSAPP_LIST_DESCRIPTION_MAX_LENGTH = 72
 WHATSAPP_PRODUCT_GREETING = (
-    "متجر ومحل اسامه الصراحه للتجاره يرحب بكم،،الرجاء تحديد الخيار الذي تريد حجزه"
+    "أهلاً وسهلاً بك في متجر أسامة الصراحة للأزياء 🌷\n"
+    "اختر من القائمة الخيار الذي ترغب بحجزه."
 )
 
 
@@ -3168,9 +3172,16 @@ def build_whatsapp_variant_menu(session: dict) -> tuple[dict, list[str], dict[st
         variant_labels[row["id"]] = label
     if not rows:
         return None
+    customer_name = session.get("customer_name")
+    greeting = WHATSAPP_PRODUCT_GREETING
+    if isinstance(customer_name, str) and customer_name.strip():
+        greeting = (
+            f"أهلاً {customer_name.strip()}، يسعدنا خدمتك في متجر "
+            "أسامة الصراحة للأزياء 🌷\nاختر من القائمة الخيار الذي ترغب بحجزه."
+        )
     interactive = {
         "type": "list",
-        "body": {"text": WHATSAPP_PRODUCT_GREETING},
+        "body": {"text": greeting},
         "action": {
             "button": "عرض الخيارات",
             "sections": [{"title": "الخيارات المتاحة", "rows": rows}],
@@ -3269,7 +3280,11 @@ async def start_whatsapp_product_order(
     )
     if not product:
         return {"kind": "reply", "session_mode": "keep",
-                "text": "المنتج غير مسجل لدينا. أرسل صورة منتج آخر."}
+                "text": (
+                    "نعتذر، هذا المنتج غير متوفر حالياً. 🌷\n"
+                    "أرسل صورة منتج آخر وسنسعد بخدمتك على مدار اليوم.\n"
+                    "مع تحيات متجر أسامة الصراحة للأزياء."
+                )}
     product = _flatten_product_type(product)
     customer_name = None
     if GOOGLE_CONTACTS_ENABLED:
@@ -3280,14 +3295,21 @@ async def start_whatsapp_product_order(
                 .eq("owner_id", product["owner_id"]).eq("phone", phone)
                 .eq("is_ambiguous", False).limit(1)
             )
-            customer_name = contacts.data[0].get("display_name") if contacts.data else None
-    else:
+            if contacts.data:
+                contact_name = contacts.data[0].get("display_name")
+                if isinstance(contact_name, str) and contact_name.strip():
+                    customer_name = contact_name.strip()
+    if not customer_name:
         customers = await _execute_db_query(
             supabase_admin.table("orders").select("customer_name")
             .eq("owner_id", product["owner_id"]).eq("customer_phone", sender)
-            .not_.eq("customer_name", "عميل واتساب").limit(1)
+            .not_.eq("customer_name", "عميل واتساب")
+            .order("created_at", desc=True).limit(1)
         )
-        customer_name = customers.data[0].get("customer_name") if customers.data else None
+        if customers.data:
+            order_name = customers.data[0].get("customer_name")
+            if isinstance(order_name, str) and order_name.strip():
+                customer_name = order_name.strip()
     session = {
         "owner_id": product["owner_id"], "product_id": product["id"],
         "product_type_id": product.get("product_type_id", 1),
@@ -4011,7 +4033,11 @@ async def process_whatsapp_text(sender: str, session: dict, text: str) -> dict:
         return advance_whatsapp_order_details(session, text)
     return {
         "kind": "reply", "session_mode": "keep",
-        "text": "لبدء الطلب، أرسل صورة المنتج وسأطلب فقط المواصفات اللازمة إن وجدت.",
+        "text": (
+            "أهلاً بك في متجر أسامة الصراحة للأزياء 🌷\n"
+            "لبدء الحجز، أرسل صورة واضحة للمنتج وتأكد من ظهور الباركود أسفل الصورة.\n"
+            "بعد قراءة الباركود، سنعرض لك الخيارات المتاحة للمنتج الذي اخترته."
+        ),
     }
 
     intent = analysis["intent"]
@@ -5400,6 +5426,11 @@ def update_order_status(
         raise
     except Exception as e:
         print("❌ Error updating order status:", repr(e))
+        if "INVALID_ORDER_STATUS_TRANSITION" in str(e):
+            raise HTTPException(
+                status_code=422,
+                detail="لا يمكن نقل الطلب من حالته الحالية إلى الحالة المختارة.",
+            ) from e
         if "ARCHIVED_PRODUCT_ORDER" in str(e):
             raise HTTPException(
                 status_code=409,
