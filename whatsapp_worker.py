@@ -1,7 +1,10 @@
 import asyncio
 import io
 import logging
+import re
+from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 from PIL import Image, UnidentifiedImageError
@@ -15,12 +18,26 @@ MAX_IMAGE_PIXELS = 25_000_000
 IMAGE_CONCURRENCY = 2
 INBOX_CONCURRENCY = 4
 OUTBOX_CONCURRENCY = 2
+ORDER_CONFIRMATION_CONCURRENCY = 2
+DELIVERY_NOTIFICATION_CONCURRENCY = 2
 POLL_SECONDS = 2
 LEASE_RENEW_SECONDS = 30
 
 
 class UnusableImageError(Exception):
     pass
+
+
+class PermanentOrderConfirmationError(Exception):
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
+
+
+class PermanentDeliveryNotificationError(Exception):
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
 
 
 async def rpc(name: str, params: dict | None = None) -> Any:
@@ -302,6 +319,100 @@ async def deliver_outbox(job: dict, client: httpx.AsyncClient) -> None:
     raise ValueError("Unknown outgoing message type")
 
 
+async def deliver_order_confirmation(job: dict, client: httpx.AsyncClient) -> None:
+    phone = job.get("customer_phone")
+    if not isinstance(phone, str) or not re.fullmatch(r"[1-9][0-9]{7,14}", phone):
+        raise PermanentOrderConfirmationError("customer_phone_invalid")
+
+    expiry_value = job.get("expires_at")
+    if not isinstance(expiry_value, str):
+        raise PermanentOrderConfirmationError("message_timestamp_missing")
+    try:
+        expires_at = datetime.fromisoformat(expiry_value.replace("Z", "+00:00"))
+    except ValueError as error:
+        raise PermanentOrderConfirmationError("message_timestamp_invalid") from error
+    if expires_at.tzinfo is None:
+        raise PermanentOrderConfirmationError("message_timestamp_invalid")
+    if expires_at <= datetime.now(timezone.utc):
+        raise PermanentOrderConfirmationError("message_window_expired")
+
+    image_url = job.get("product_image_url")
+    if not isinstance(image_url, str) or not image_url:
+        raise PermanentOrderConfirmationError("product_image_missing")
+    parsed_image_url = urlparse(image_url)
+    if parsed_image_url.scheme != "https" or not parsed_image_url.netloc:
+        raise PermanentOrderConfirmationError("product_image_url_invalid")
+
+    response = await client.post(
+        f"https://graph.facebook.com/v19.0/{main.PHONE_NUMBER_ID}/messages",
+        headers={"Authorization": f"Bearer {main.WHATSAPP_TOKEN}"},
+        json={
+            "messaging_product": "whatsapp",
+            "to": phone,
+            "type": "image",
+            "image": {
+                "link": image_url,
+                "caption": "تم تأكيد حجزك لهذا المنتج",
+            },
+        },
+    )
+    response.raise_for_status()
+    try:
+        payload = response.json()
+    except ValueError as error:
+        raise RuntimeError("WhatsApp returned an invalid confirmation response") from error
+    messages = payload.get("messages") if isinstance(payload, dict) else None
+    if not isinstance(messages, list) or not messages or not messages[0].get("id"):
+        raise RuntimeError("WhatsApp did not confirm the reservation message")
+
+
+async def deliver_order_delivery_notification(
+    job: dict, client: httpx.AsyncClient
+) -> str:
+    phone = job.get("recipient_phone")
+    message_body = job.get("message_body")
+    if not isinstance(phone, str) or not re.fullmatch(r"[1-9][0-9]{7,14}", phone):
+        raise PermanentDeliveryNotificationError("customer_phone_invalid")
+    if not isinstance(message_body, str) or not 1 <= len(message_body) <= 4096:
+        raise PermanentDeliveryNotificationError("message_body_invalid")
+
+    response = await client.post(
+        f"https://graph.facebook.com/v19.0/{main.PHONE_NUMBER_ID}/messages",
+        headers={"Authorization": f"Bearer {main.WHATSAPP_TOKEN}"},
+        json={
+            "messaging_product": "whatsapp",
+            "to": phone,
+            "type": "text",
+            "text": {"body": message_body},
+        },
+    )
+    if response.status_code == 400:
+        try:
+            payload = response.json()
+        except ValueError:
+            payload = {}
+        api_error = payload.get("error") if isinstance(payload, dict) else None
+        if isinstance(api_error, dict) and str(api_error.get("code")) == "131047":
+            raise PermanentDeliveryNotificationError("message_window_expired")
+    if 400 <= response.status_code < 500 and response.status_code != 429:
+        raise PermanentDeliveryNotificationError("whatsapp_rejected_message")
+    response.raise_for_status()
+    try:
+        payload = response.json()
+    except ValueError as error:
+        raise RuntimeError("WhatsApp returned an invalid delivery response") from error
+    messages = payload.get("messages") if isinstance(payload, dict) else None
+    if (
+        not isinstance(messages, list)
+        or not messages
+        or not isinstance(messages[0], dict)
+        or not isinstance(messages[0].get("id"), str)
+        or not messages[0]["id"]
+    ):
+        raise RuntimeError("WhatsApp did not confirm the delivery notification")
+    return messages[0]["id"]
+
+
 async def notify_order_owner(message_id: str) -> None:
     try:
         response = await main._execute_db_query(
@@ -333,13 +444,23 @@ async def notify_order_owner(message_id: str) -> None:
 
 
 async def renew_lease(kind: str, job: dict, lost: asyncio.Event) -> None:
-    name = "renew_whatsapp_message_lease" if kind == "inbox" else "renew_whatsapp_outbox_lease"
+    if kind == "inbox":
+        name = "renew_whatsapp_message_lease"
+    elif kind == "outbox":
+        name = "renew_whatsapp_outbox_lease"
+    elif kind == "order_confirmation":
+        name = "renew_whatsapp_order_confirmation_lease"
+    else:
+        name = "renew_order_delivery_whatsapp_lease"
+    params = (
+        {"p_notification_id": job["id"], "p_lease_token": job["lease_token"]}
+        if kind in {"order_confirmation", "delivery_notification"}
+        else {"p_message_id": job["message_id"], "p_lease_token": job["lease_token"]}
+    )
     while True:
         await asyncio.sleep(LEASE_RENEW_SECONDS)
         try:
-            renewed = await rpc(name, {
-                "p_message_id": job["message_id"], "p_lease_token": job["lease_token"],
-            })
+            renewed = await rpc(name, params)
             if renewed is not True:
                 log.error("WhatsApp %s lease was lost", kind)
                 lost.set()
@@ -355,7 +476,11 @@ async def process_claim(
 ) -> None:
     lost = asyncio.Event()
     heartbeat = asyncio.create_task(renew_lease(kind, job, lost))
-    params = {"p_message_id": job["message_id"], "p_lease_token": job["lease_token"]}
+    params = (
+        {"p_notification_id": job["id"], "p_lease_token": job["lease_token"]}
+        if kind in {"order_confirmation", "delivery_notification"}
+        else {"p_message_id": job["message_id"], "p_lease_token": job["lease_token"]}
+    )
     try:
         if kind == "inbox":
             action = await plan_message(job, client, image_slots)
@@ -367,7 +492,7 @@ async def process_claim(
                 else "finish_whatsapp_message"
             )
             completed = await rpc(finish_rpc, {**params, "p_action": action})
-        else:
+        elif kind == "outbox":
             renewed = await rpc("renew_whatsapp_outbox_lease", params)
             if renewed is not True or lost.is_set():
                 raise RuntimeError("Delivery lease lost")
@@ -375,6 +500,31 @@ async def process_claim(
             if lost.is_set():
                 raise RuntimeError("Delivery lease lost after sending")
             completed = await rpc("finish_whatsapp_outbox", params)
+        elif kind == "order_confirmation":
+            renewed = await rpc(
+                "renew_whatsapp_order_confirmation_lease", params
+            )
+            if renewed is not True or lost.is_set():
+                raise RuntimeError("Order confirmation lease lost")
+            await deliver_order_confirmation(job, client)
+            if lost.is_set():
+                raise RuntimeError("Order confirmation lease lost after sending")
+            completed = await rpc("finish_whatsapp_order_confirmation", params)
+        elif kind == "delivery_notification":
+            renewed = await rpc("renew_order_delivery_whatsapp_lease", params)
+            if renewed is not True or lost.is_set():
+                raise RuntimeError("Delivery notification lease was lost")
+            provider_message_id = await deliver_order_delivery_notification(
+                job, client
+            )
+            if lost.is_set():
+                raise RuntimeError("Delivery notification lease lost after sending")
+            completed = await rpc(
+                "finish_order_delivery_whatsapp_notification",
+                {**params, "p_provider_message_id": provider_message_id},
+            )
+        else:
+            raise ValueError(f"Unknown WhatsApp queue: {kind}")
         if completed is not True:
             raise RuntimeError("WhatsApp completion rejected")
         if kind == "inbox" and action.get("kind") == "order":
@@ -383,9 +533,40 @@ async def process_claim(
         raise
     except Exception as error:
         log.error("WhatsApp %s processing failed: %s", kind, type(error).__name__)
-        failure_rpc = "fail_whatsapp_message" if kind == "inbox" else "fail_whatsapp_outbox"
+        if kind == "inbox":
+            failure_rpc = "fail_whatsapp_message"
+            failure_params = {**params, "p_error": type(error).__name__}
+        elif kind == "outbox":
+            failure_rpc = "fail_whatsapp_outbox"
+            failure_params = {**params, "p_error": type(error).__name__}
+        elif kind == "order_confirmation":
+            failure_rpc = "fail_whatsapp_order_confirmation"
+            failure_params = {
+                **params,
+                "p_error": (
+                    error.code
+                    if isinstance(error, PermanentOrderConfirmationError)
+                    else type(error).__name__
+                ),
+                "p_retryable": not isinstance(
+                    error, PermanentOrderConfirmationError
+                ),
+            }
+        else:
+            failure_rpc = "fail_order_delivery_whatsapp_notification"
+            failure_params = {
+                **params,
+                "p_error": (
+                    error.code
+                    if isinstance(error, PermanentDeliveryNotificationError)
+                    else type(error).__name__
+                ),
+                "p_retryable": not isinstance(
+                    error, PermanentDeliveryNotificationError
+                ),
+            }
         try:
-            recorded = await rpc(failure_rpc, {**params, "p_error": type(error).__name__})
+            recorded = await rpc(failure_rpc, failure_params)
             if recorded is not True:
                 log.error("WhatsApp %s failure could not be recorded: lease lost", kind)
         except Exception as record_error:
@@ -396,14 +577,27 @@ async def process_claim(
 
 
 async def consume(kind: str, client: httpx.AsyncClient, image_slots: asyncio.Semaphore) -> None:
-    claim_rpc = "claim_whatsapp_message" if kind == "inbox" else "claim_whatsapp_outbox"
+    claim_rpc = {
+        "inbox": "claim_whatsapp_message",
+        "outbox": "claim_whatsapp_outbox",
+        "order_confirmation": "claim_whatsapp_order_confirmation",
+        "delivery_notification": "claim_order_delivery_whatsapp_notification",
+    }.get(kind)
+    if claim_rpc is None:
+        raise ValueError(f"Unknown WhatsApp queue: {kind}")
     while True:
         try:
             job = await rpc(claim_rpc)
             if job is None:
                 await asyncio.sleep(POLL_SECONDS)
                 continue
-            if not isinstance(job, dict) or not job.get("message_id") or not job.get("lease_token"):
+            job_id = (
+                job.get("id")
+                if isinstance(job, dict)
+                and kind in {"order_confirmation", "delivery_notification"}
+                else job.get("message_id") if isinstance(job, dict) else None
+            )
+            if not isinstance(job, dict) or not job_id or not job.get("lease_token"):
                 raise RuntimeError("Invalid WhatsApp claim response")
             await process_claim(kind, job, client, image_slots)
         except asyncio.CancelledError:
@@ -423,6 +617,11 @@ async def run_worker() -> None:
             "sequence_id, forward_media_id, forward_phone, customer_notified, "
             "interactive_payload",
         ),
+        ("whatsapp_order_confirmation_notifications", "id, order_id, status, expires_at"),
+        (
+            "order_delivery_whatsapp_notifications",
+            "id, batch_id, status, recipient_phone, message_body",
+        ),
         ("whatsapp_sessions", "sender_phone"),
         ("orders", "customer_weight_kg"),
         ("store_settings", "phone"),
@@ -435,6 +634,14 @@ async def run_worker() -> None:
         await asyncio.gather(
             *(consume("inbox", client, image_slots) for _ in range(INBOX_CONCURRENCY)),
             *(consume("outbox", client, image_slots) for _ in range(OUTBOX_CONCURRENCY)),
+            *(
+                consume("order_confirmation", client, image_slots)
+                for _ in range(ORDER_CONFIRMATION_CONCURRENCY)
+            ),
+            *(
+                consume("delivery_notification", client, image_slots)
+                for _ in range(DELIVERY_NOTIFICATION_CONCURRENCY)
+            ),
         )
 
 
