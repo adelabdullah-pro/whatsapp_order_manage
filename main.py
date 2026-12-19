@@ -31,7 +31,7 @@ from fastapi import (
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile as StarletteUploadFile
-from pydantic import BaseModel, EmailStr, StrictInt
+from pydantic import BaseModel, EmailStr, StrictBool, StrictInt
 from supabase import create_client, Client, ClientOptions
 from dotenv import load_dotenv
 import qrcode
@@ -2553,6 +2553,30 @@ class WhatsAppForwardingConfigurationError(ValueError):
     pass
 
 
+WHATSAPP_AUTO_REPLY_PAUSED_MESSAGE = (
+    "نعتذر لك 🌷 نظام الحجز في متجر أسامة الصراحة للأزياء متوقف مؤقتاً "
+    "لإجراء بعض التحديثات، وسنعود لخدمتك قريباً. شكراً لتفهمك."
+)
+
+
+async def whatsapp_auto_reply_enabled() -> bool:
+    result = await _execute_db_query(
+        supabase_admin.table("store_settings")
+        .select("whatsapp_auto_reply_enabled")
+        .limit(2)
+    )
+    if not isinstance(result.data, list):
+        raise RuntimeError("Invalid WhatsApp automation settings response")
+    if not result.data:
+        return True
+    if len(result.data) != 1:
+        raise RuntimeError("WhatsApp automation requires one store configuration")
+    enabled = result.data[0].get("whatsapp_auto_reply_enabled")
+    if type(enabled) is not bool:
+        raise RuntimeError("Invalid WhatsApp automation setting")
+    return enabled
+
+
 async def whatsapp_image_forward_action(
     media_id: str | None, customer_name: str | None = None,
 ) -> dict:
@@ -5039,6 +5063,12 @@ async def receive_whatsapp_message(request: Request):
                     if not sender_phone:
                         continue
 
+                    if not await whatsapp_auto_reply_enabled():
+                        await send_whatsapp_message(
+                            sender_phone, WHATSAPP_AUTO_REPLY_PAUSED_MESSAGE
+                        )
+                        continue
+
                     session = USER_SESSIONS.get(sender_phone, {})
                     if message.get("type") == "image":
                         if session.get("product_id"):
@@ -6760,6 +6790,10 @@ class StoreSettingsSchema(BaseModel):
     model_number_font_size: Optional[Literal[16, 20, 24, 28, 32, 36]] = None
 
 
+class WhatsAppAutoReplySettingsSchema(BaseModel):
+    enabled: StrictBool
+
+
 async def _store_model_number_font_size(owner_id: str) -> int:
     result = await _execute_db_query(
         supabase_admin.table("store_settings")
@@ -7159,6 +7193,70 @@ def save_store_settings(
     except Exception as e:
         print("❌ Error saving store settings:", repr(e))
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/settings/whatsapp/automation")
+async def get_whatsapp_auto_reply_settings(
+    user_id: str = Depends(require_store_permission("settings.view")),
+):
+    try:
+        result = await _execute_db_query(
+            supabase_admin.table("store_settings")
+            .select("whatsapp_auto_reply_enabled")
+            .eq("owner_id", user_id)
+            .limit(1)
+        )
+    except Exception as error:
+        logging.getLogger("uvicorn.error.whatsapp_settings").error(
+            "WhatsApp automation setting read failed: %s",
+            type(error).__name__,
+        )
+        raise HTTPException(
+            status_code=503,
+            detail="تعذر قراءة حالة الرد الآلي",
+        ) from error
+    if not isinstance(result.data, list) or len(result.data) > 1:
+        raise HTTPException(
+            status_code=503,
+            detail="تعذر قراءة حالة الرد الآلي",
+        )
+    enabled = (
+        result.data[0].get("whatsapp_auto_reply_enabled")
+        if result.data
+        else True
+    )
+    if type(enabled) is not bool:
+        raise HTTPException(
+            status_code=503,
+            detail="إعداد الرد الآلي غير صالح",
+        )
+    return {"status": "success", "data": {"enabled": enabled}}
+
+
+@app.patch("/api/settings/whatsapp/automation")
+async def update_whatsapp_auto_reply_settings(
+    settings: WhatsAppAutoReplySettingsSchema,
+    user_id: str = Depends(require_store_permission("settings.edit")),
+):
+    try:
+        result = await _execute_db_query(
+            supabase_admin.rpc(
+                "set_whatsapp_auto_reply_enabled",
+                {"p_owner_id": user_id, "p_enabled": settings.enabled},
+            )
+        )
+        if result.data is not True:
+            raise RuntimeError("WhatsApp automation setting update was not confirmed")
+    except Exception as error:
+        logging.getLogger("uvicorn.error.whatsapp_settings").error(
+            "WhatsApp automation setting update failed: %s",
+            type(error).__name__,
+        )
+        raise HTTPException(
+            status_code=503,
+            detail="تعذر حفظ إعداد الرد الآلي",
+        ) from error
+    return {"status": "success", "data": {"enabled": settings.enabled}}
 
 
 @app.get("/api/settings/whatsapp")
