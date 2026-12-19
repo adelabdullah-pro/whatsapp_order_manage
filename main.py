@@ -30,7 +30,7 @@ from fastapi import (
 )
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
-from pydantic import BaseModel, EmailStr
+from pydantic import BaseModel, EmailStr, StrictInt
 from supabase import create_client, Client, ClientOptions
 from dotenv import load_dotenv
 import qrcode
@@ -5041,6 +5041,7 @@ class OrderStatusUpdate(BaseModel):
     notes: Optional[str] = None
     shipping_address: Optional[str] = None
     delivery_reviewed: Optional[bool] = None
+    delivery_city_id: Optional[StrictInt] = None
 
 
 class BasketStatusUpdate(BaseModel):
@@ -5201,6 +5202,28 @@ def get_order_confirmation_notifications(
 
 
 # 1. جلب قائمة الطلبات مع إمكانية التصفية والبحث
+@app.get("/api/order-delivery-cities")
+def get_order_delivery_cities(
+    user_id: str = Depends(require_store_permission("orders.change_status")),
+):
+    try:
+        response = (
+            supabase_admin.table("citys")
+            .select("id, name_ar")
+            .eq("is_active", True)
+            .order("id")
+            .limit(100)
+            .execute()
+        )
+        return {"status": "success", "data": response.data or []}
+    except Exception as error:
+        print("Error fetching order delivery cities:", repr(error))
+        raise HTTPException(
+            status_code=500,
+            detail="تعذر جلب قائمة المحافظات",
+        ) from error
+
+
 @app.get("/api/orders")
 def get_orders(
     status: Optional[str] = None, 
@@ -5429,20 +5452,27 @@ def update_order_status(
                 "مبيع مباشر من المعرض",
             }
             or data.delivery_reviewed is None
+            or data.delivery_city_id is None
+            or not 1 <= data.delivery_city_id <= 32767
         ):
             raise HTTPException(
                 status_code=422,
-                detail="أدخل عنوان توصيل صالحاً وحدد حالة مراجعة الطلب.",
+                detail="أدخل عنوان التوصيل واختر المحافظة وحدد حالة المراجعة.",
             )
-        rpc_name = "transition_order_to_out_for_delivery"
+        rpc_name = "transition_order_to_out_for_delivery_with_city"
         rpc_params = {
             "p_order_id": order_id,
             "p_owner_id": user_id,
             "p_shipping_address": shipping_address,
             "p_delivery_reviewed": data.delivery_reviewed,
+            "p_delivery_city_id": data.delivery_city_id,
         }
     else:
-        if data.shipping_address is not None or data.delivery_reviewed is not None:
+        if (
+            data.shipping_address is not None
+            or data.delivery_reviewed is not None
+            or data.delivery_city_id is not None
+        ):
             raise HTTPException(
                 status_code=422,
                 detail="بيانات التوصيل مسموحة فقط عند نقل الطلب إلى قيد التوصيل.",
@@ -5483,6 +5513,16 @@ def update_order_status(
             raise HTTPException(
                 status_code=422,
                 detail="عنوان التوصيل غير صالح أو بيانات المراجعة غير مكتملة.",
+            ) from e
+        if "INVALID_DELIVERY_DATA" in str(e):
+            raise HTTPException(
+                status_code=422,
+                detail="بيانات التوصيل غير مكتملة أو غير صالحة.",
+            ) from e
+        if "INVALID_DELIVERY_CITY" in str(e):
+            raise HTTPException(
+                status_code=422,
+                detail="المحافظة المختارة غير متاحة.",
             ) from e
         if "ARCHIVED_PRODUCT_ORDER" in str(e):
             raise HTTPException(
