@@ -28,6 +28,16 @@ class UnusableImageError(Exception):
     pass
 
 
+class ImageForwardError(Exception):
+    def __init__(self, cause: Exception):
+        super().__init__(type(cause).__name__)
+        self.permanent = (
+            isinstance(cause, httpx.HTTPStatusError)
+            and 400 <= cause.response.status_code < 500
+            and cause.response.status_code != 429
+        )
+
+
 class PermanentOrderConfirmationError(Exception):
     def __init__(self, code: str):
         super().__init__(code)
@@ -99,6 +109,14 @@ async def forward_unrecognized_product_image(
     except main.WhatsAppForwardingConfigurationError as error:
         log.error("WhatsApp forwarding configuration error: %s", error)
         return reply("تعذر تحويل الصورة للتاجر حالياً، يرجى التواصل معه مباشرة.")
+
+
+async def plan_failed_image(sender: str, media_id: str | None, session: dict, text: str) -> dict:
+    try:
+        return await main.whatsapp_failed_image_action(sender, media_id, session, text)
+    except main.WhatsAppForwardingConfigurationError as error:
+        log.error("WhatsApp forwarding configuration error: %s", error)
+        return reply(main.WHATSAPP_IMAGE_FORWARD_FAILURE_MESSAGE)
 
 
 def _pending_product_orders(session: dict) -> list:
@@ -207,10 +225,24 @@ async def plan_message(
             async with image_slots:
                 barcode = await decode_image(client, image.get("id"))
         except UnusableImageError:
+            if main.WHATSAPP_IMAGE_FAILURE_ALERTS_ENABLED:
+                return preserve_auto_reply_state(await plan_failed_image(
+                    sender, image.get("id"), session, main.WHATSAPP_INVALID_IMAGE_MESSAGE
+                ))
             return preserve_auto_reply_state(
                 reply("تعذر قراءة الصورة. يرجى إرسال صورة واضحة وصالحة.")
             )
+        except (httpx.HTTPError, RuntimeError, ValueError):
+            if not main.WHATSAPP_IMAGE_FAILURE_ALERTS_ENABLED:
+                raise
+            return preserve_auto_reply_state(await plan_failed_image(
+                sender, image.get("id"), session, main.WHATSAPP_INVALID_IMAGE_MESSAGE
+            ))
         if not barcode:
+            if main.WHATSAPP_IMAGE_FAILURE_ALERTS_ENABLED:
+                return preserve_auto_reply_state(await plan_failed_image(
+                    sender, image.get("id"), session, main.WHATSAPP_UNREADABLE_QR_MESSAGE
+                ))
             return preserve_auto_reply_state(
                 await forward_unrecognized_product_image(image.get("id"), session)
             )
@@ -293,8 +325,58 @@ async def plan_message(
     )
 
 
+async def send_image_notice_text(
+    job: dict, client: httpx.AsyncClient, phone: str, text: str, phase: str,
+) -> None:
+    response = await client.post(
+        f"https://graph.facebook.com/v19.0/{main.PHONE_NUMBER_ID}/messages",
+        headers={"Authorization": f"Bearer {main.WHATSAPP_TOKEN}"},
+        json={
+            "messaging_product": "whatsapp", "to": phone,
+            "type": "text", "text": {"body": text},
+        },
+    )
+    response.raise_for_status()
+    payload = response.json()
+    messages = payload.get("messages") if isinstance(payload, dict) else None
+    if (
+        not isinstance(messages, list) or not messages
+        or not isinstance(messages[0], dict)
+        or not isinstance(messages[0].get("id"), str)
+        or not messages[0]["id"]
+    ):
+        raise RuntimeError("WhatsApp did not confirm image notice")
+    marked = await rpc("mark_whatsapp_image_notice", {
+        "p_message_id": job["message_id"],
+        "p_lease_token": job["lease_token"],
+        "p_phase": phase,
+    })
+    if marked is not True:
+        raise RuntimeError("WhatsApp image notice lease lost")
+
+
 async def deliver_outbox(job: dict, client: httpx.AsyncClient) -> None:
     if job["kind"] == "text":
+        if job.get("image_alert_mode") is True:
+            owner_error = None
+            if not job.get("image_alert_owner_sent"):
+                try:
+                    await send_image_notice_text(
+                        job, client, job["image_alert_phone"], job["image_alert_text"], "owner"
+                    )
+                except (httpx.HTTPError, RuntimeError, ValueError) as error:
+                    owner_error = error
+            if not job.get("image_initial_customer_sent"):
+                await send_image_notice_text(
+                    job, client, job["sender_phone"], job["text_body"], "initial"
+                )
+            if not job.get("image_failure_customer_sent"):
+                await send_image_notice_text(
+                    job, client, job["sender_phone"], job["image_failure_text"], "failure"
+                )
+            if owner_error is not None:
+                raise owner_error
+            return
         if not job.get("customer_notified"):
             response = await client.post(
                 f"https://graph.facebook.com/v19.0/{main.PHONE_NUMBER_ID}/messages",
@@ -325,10 +407,16 @@ async def deliver_outbox(job: dict, client: httpx.AsyncClient) -> None:
                 if marked is not True:
                     raise RuntimeError("WhatsApp notification lease lost")
         if job.get("forward_media_id"):
-            await main.send_whatsapp_image(
-                client, job["forward_phone"], job["forward_media_id"],
-                job["sender_phone"], job.get("forward_customer_name"),
-            )
+            try:
+                await main.send_whatsapp_image(
+                    client, job["forward_phone"], job["forward_media_id"],
+                    job["sender_phone"], job.get("forward_customer_name"),
+                    require_confirmation=bool(job.get("image_alert_phone")),
+                )
+            except (httpx.HTTPError, RuntimeError, ValueError) as error:
+                if job.get("image_alert_phone"):
+                    raise ImageForwardError(error) from error
+                raise
         return
     if job["kind"] == "interactive":
         response = await client.post(
@@ -528,16 +616,20 @@ async def process_claim(
             if lost.is_set():
                 raise RuntimeError("Processing lease lost")
             finish_rpc = (
-                "finish_whatsapp_image_forward_message"
-                if action.get("forward_media_id")
+                "finish_whatsapp_image_notice"
+                if action.get("image_alert_phone")
                 else (
-                    "finish_whatsapp_order_with_contact"
-                    if action.get("kind") == "order"
-                    and main.WHATSAPP_CUSTOMER_NAMES_ENABLED
+                    "finish_whatsapp_image_forward_message"
+                    if action.get("forward_media_id")
                     else (
-                        "finish_whatsapp_action"
-                        if action.get("kind") in {"interactive", "order"}
-                        else "finish_whatsapp_message"
+                        "finish_whatsapp_order_with_contact"
+                        if action.get("kind") == "order"
+                        and main.WHATSAPP_CUSTOMER_NAMES_ENABLED
+                        else (
+                            "finish_whatsapp_action"
+                            if action.get("kind") in {"interactive", "order"}
+                            else "finish_whatsapp_message"
+                        )
                     )
                 )
             )
@@ -583,6 +675,21 @@ async def process_claim(
         raise
     except Exception as error:
         log.error("WhatsApp %s processing failed: %s", kind, type(error).__name__)
+        if (
+            kind == "outbox"
+            and isinstance(error, ImageForwardError)
+            and (error.permanent or job.get("attempts", 0) >= 5)
+        ):
+            try:
+                switched = await rpc("start_whatsapp_image_failure_notice", params)
+                if switched is True:
+                    return
+                log.error("WhatsApp image failure notice could not be scheduled")
+            except Exception as switch_error:
+                log.error(
+                    "WhatsApp image failure notice scheduling failed: %s",
+                    type(switch_error).__name__,
+                )
         if kind == "inbox":
             failure_rpc = "fail_whatsapp_message"
             failure_params = {**params, "p_error": type(error).__name__}
@@ -677,6 +784,14 @@ async def run_worker() -> None:
         ("store_settings", "phone, whatsapp_auto_reply_enabled"),
     ):
         await main._execute_db_query(main.supabase_admin.table(table).select(field).limit(1))
+    if main.WHATSAPP_IMAGE_FAILURE_ALERTS_ENABLED:
+        await main._execute_db_query(
+            main.supabase_admin.table("whatsapp_outbox").select(
+                "image_alert_mode, image_alert_phone, image_alert_text, "
+                "image_failure_text, image_initial_customer_sent, "
+                "image_failure_customer_sent, image_alert_owner_sent"
+            ).limit(1)
+        )
     image_slots = asyncio.Semaphore(IMAGE_CONCURRENCY)
     limits = httpx.Limits(max_connections=20, max_keepalive_connections=10)
     async with httpx.AsyncClient(timeout=30, limits=limits) as client:
