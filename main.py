@@ -2553,7 +2553,9 @@ class WhatsAppForwardingConfigurationError(ValueError):
     pass
 
 
-async def whatsapp_image_forward_action(media_id: str) -> dict:
+async def whatsapp_image_forward_action(
+    media_id: str | None, customer_name: str | None = None,
+) -> dict:
     if not isinstance(media_id, str) or not media_id.strip():
         raise WhatsAppForwardingConfigurationError("WhatsApp image media ID is missing")
     result = await _execute_db_query(
@@ -2579,18 +2581,38 @@ async def whatsapp_image_forward_action(media_id: str) -> dict:
         merchant_phone = merchant_phone[2:]
     if not re.fullmatch(r"[1-9][0-9]{7,14}", merchant_phone):
         raise WhatsAppForwardingConfigurationError("Store phone is invalid")
+    forwarded_name = (
+        customer_name.strip()
+        if isinstance(customer_name, str) and customer_name.strip()
+        else None
+    )
     return {
         "kind": "reply", "session_mode": "keep",
-        "text": "شكراً لإرسال الصورة 🌷 طلبك قيد البحث وسيتواصل معك التاجر.",
-        "forward_media_id": media_id, "forward_phone": merchant_phone,
+        "text": (
+            "لم نتمكن من التعرف على المنتج أو العثور عليه في نظامنا، لذلك لم يتم حفظه. "
+            "استلمنا الصورة، وسيتم تحويلها إلى مدير المتجر ليراجعها ويتواصل معك "
+            "لاستكمال اسم المنتج وإضافته إلى النظام. 🌷"
+        ),
+        "forward_media_id": media_id,
+        "forward_phone": merchant_phone,
+        "forward_customer_name": forwarded_name,
     }
 
 
 async def send_whatsapp_image(
-    client: httpx.AsyncClient, to_phone: str, media_id: str, sender: str
+    client: httpx.AsyncClient,
+    to_phone: str,
+    media_id: str,
+    sender: str,
+    customer_name: str | None = None,
 ) -> None:
     if not WHATSAPP_TOKEN or not PHONE_NUMBER_ID:
         raise RuntimeError("WhatsApp sending is not configured")
+    forwarded_name = (
+        customer_name.strip()
+        if isinstance(customer_name, str) and customer_name.strip()
+        else "غير معروف"
+    )
     response = await client.post(
         f"https://graph.facebook.com/v19.0/{PHONE_NUMBER_ID}/messages",
         headers={"Authorization": f"Bearer {WHATSAPP_TOKEN}"},
@@ -2598,7 +2620,11 @@ async def send_whatsapp_image(
             "messaging_product": "whatsapp", "to": to_phone, "type": "image",
             "image": {
                 "id": media_id,
-                "caption": f"صورة منتج أرسلها العميل.\nرقم العميل: {sender}",
+                "caption": (
+                    "صورة منتج لم يتم التعرف عليه أو لم يُعثر عليه في النظام.\n"
+                    f"اسم العميل: {forwarded_name}\n"
+                    f"رقم العميل: {sender}"
+                ),
             },
         },
     )
@@ -3470,6 +3496,7 @@ async def start_whatsapp_product_order(
     )
     if not product:
         return {"kind": "reply", "session_mode": "keep",
+                "reason": "product_not_found",
                 "text": (
                     "نعتذر، هذا المنتج غير متوفر حالياً. 🌷\n"
                     "أرسل صورة منتج آخر وسنسعد بخدمتك على مدار اليوم.\n"
@@ -5031,11 +5058,14 @@ async def receive_whatsapp_message(request: Request):
                             continue
                         if not barcode_value:
                             try:
-                                forward = await whatsapp_image_forward_action(image.get("id"))
+                                forward = await whatsapp_image_forward_action(
+                                    image.get("id"), session.get("customer_name")
+                                )
                                 async with httpx.AsyncClient(timeout=30) as client:
                                     await send_whatsapp_image(
                                         client, forward["forward_phone"],
                                         forward["forward_media_id"], sender_phone,
+                                        forward["forward_customer_name"],
                                     )
                             except Exception as error:
                                 if isinstance(error, WhatsAppForwardingConfigurationError):
@@ -5056,6 +5086,31 @@ async def receive_whatsapp_message(request: Request):
                             sender_phone, barcode_value, image.get("caption", ""),
                             session.get("conversation_history"),
                         )
+                        if action.get("reason") == "product_not_found":
+                            try:
+                                forward = await whatsapp_image_forward_action(
+                                    image.get("id"), session.get("customer_name")
+                                )
+                                async with httpx.AsyncClient(timeout=30) as client:
+                                    await send_whatsapp_image(
+                                        client, forward["forward_phone"],
+                                        forward["forward_media_id"], sender_phone,
+                                        forward["forward_customer_name"],
+                                    )
+                            except Exception as error:
+                                if isinstance(error, WhatsAppForwardingConfigurationError):
+                                    print("WhatsApp image forwarding configuration:", str(error))
+                                elif isinstance(error, httpx.HTTPStatusError):
+                                    print("WhatsApp image forwarding HTTP status:", error.response.status_code)
+                                else:
+                                    print("WhatsApp image forwarding failed:", type(error).__name__)
+                                await send_whatsapp_message(
+                                    sender_phone,
+                                    "تعذر تحويل الصورة للتاجر حالياً، يرجى التواصل معه مباشرة.",
+                                )
+                            else:
+                                await send_whatsapp_message(sender_phone, forward["text"])
+                            continue
                     elif message.get("type") == "text":
                         incoming_text = message.get("text", {}).get("body", "").strip()
                         if is_invoice_request(incoming_text):
