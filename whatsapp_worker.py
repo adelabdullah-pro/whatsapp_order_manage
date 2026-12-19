@@ -193,27 +193,32 @@ async def plan_message(
     session = session_response.data[0]["session"] if session_response.data else {}
     pending = _pending_product_orders(session)
 
+    def preserve_auto_reply_state(action: dict) -> dict:
+        return main._preserve_whatsapp_auto_reply_state(session, action)
+
     if message.get("type") == "image":
         image = message.get("image") or {}
         try:
             async with image_slots:
                 barcode = await decode_image(client, image.get("id"))
         except UnusableImageError:
-            return reply("تعذر قراءة الصورة. يرجى إرسال صورة واضحة وصالحة.")
+            return preserve_auto_reply_state(
+                reply("تعذر قراءة الصورة. يرجى إرسال صورة واضحة وصالحة.")
+            )
         if not barcode:
-            return await forward_unrecognized_product_image(
-                image.get("id"), session
+            return preserve_auto_reply_state(
+                await forward_unrecognized_product_image(image.get("id"), session)
             )
         action = await main.start_whatsapp_product_order(
             sender, barcode, image.get("caption", ""),
             None if session.get("product_id") else session.get("conversation_history"),
         )
         if action.get("reason") == "product_not_found":
-            return await forward_unrecognized_product_image(
-                image.get("id"), session
+            return preserve_auto_reply_state(
+                await forward_unrecognized_product_image(image.get("id"), session)
             )
         if not session.get("product_id"):
-            return action
+            return preserve_auto_reply_state(action)
         if action.get("kind") == "interactive":
             updated = dict(session)
             updated["pending_product_orders"] = pending + [{
@@ -221,15 +226,17 @@ async def plan_message(
                 "text": action["interactive"]["body"]["text"],
                 "interactive": action["interactive"],
             }]
-            return reply(
-                "حفظت صورة المنتج في الانتظار. لنكمل المنتج الحالي أولاً.",
-                session_mode="set", session=updated,
+            return preserve_auto_reply_state(
+                reply(
+                    "حفظت صورة المنتج في الانتظار. لنكمل المنتج الحالي أولاً.",
+                    session_mode="set", session=updated,
+                )
             )
         if action.get("kind") == "order":
-            return {
+            return preserve_auto_reply_state({
                 **action, "session_mode": "set", "next_session": session,
                 "next_text": "ما زلنا نكمل طلب المنتج السابق.",
-            }
+            })
         if (
             action.get("kind") == "reply" and action.get("session_mode") == "set"
             and action.get("session", {}).get("product_id")
@@ -238,35 +245,47 @@ async def plan_message(
             updated["pending_product_orders"] = pending + [
                 {"session": action["session"], "text": action["text"]}
             ]
-            return reply(
-                "حفظت صورة المنتج في الانتظار. لنكمل المنتج الحالي أولاً.",
-                session_mode="set", session=updated,
+            return preserve_auto_reply_state(
+                reply(
+                    "حفظت صورة المنتج في الانتظار. لنكمل المنتج الحالي أولاً.",
+                    session_mode="set", session=updated,
+                )
             )
         if action.get("session_mode") == "clear":
-            return {**action, "session_mode": "keep"}
-        return action
+            return preserve_auto_reply_state({**action, "session_mode": "keep"})
+        return preserve_auto_reply_state(action)
 
     if message.get("type") == "text":
         incoming_text = (message.get("text") or {}).get("body", "").strip()
         if main.is_invoice_request(incoming_text):
-            return await main.plan_whatsapp_invoice(sender, session)
+            return preserve_auto_reply_state(
+                await main.plan_whatsapp_invoice(sender, session)
+            )
         if (
             pending
             and incoming_text.casefold() not in {"إلغاء", "الغاء", "cancel", "reset"}
         ):
-            return reply(
-                "تعذر تحليل تفاصيل المنتجات المنتظرة حالياً. يرجى التواصل مع التاجر."
+            return preserve_auto_reply_state(
+                reply(
+                    "تعذر تحليل تفاصيل المنتجات المنتظرة حالياً. يرجى التواصل مع التاجر."
+                )
             )
         action = await main.process_whatsapp_text(sender, session, incoming_text)
-        return _continue_pending_product(action, session)
+        return preserve_auto_reply_state(
+            _continue_pending_product(action, session)
+        )
 
     if message.get("type") == "interactive":
         action = main.process_whatsapp_interactive_reply(
         session, message.get("interactive")
         )
-        return _continue_pending_product(action, session)
+        return preserve_auto_reply_state(
+            _continue_pending_product(action, session)
+        )
 
-    return {"kind": "ignore", "session_mode": "keep"}
+    return preserve_auto_reply_state(
+        {"kind": "ignore", "session_mode": "keep"}
+    )
 
 
 async def deliver_outbox(job: dict, client: httpx.AsyncClient) -> None:
