@@ -169,6 +169,12 @@ _contacts_setting = os.getenv("GOOGLE_CONTACTS_ENABLED", "false").strip().lower(
 if _contacts_setting not in {"true", "false"}:
     raise RuntimeError("GOOGLE_CONTACTS_ENABLED must be true or false")
 GOOGLE_CONTACTS_ENABLED = _contacts_setting == "true"
+_customer_names_setting = os.getenv(
+    "WHATSAPP_CUSTOMER_NAMES_ENABLED", "false"
+).strip().lower()
+if _customer_names_setting not in {"true", "false"}:
+    raise RuntimeError("WHATSAPP_CUSTOMER_NAMES_ENABLED must be true or false")
+WHATSAPP_CUSTOMER_NAMES_ENABLED = _customer_names_setting == "true"
 
 
 # ==================== نماذج البيانات ====================
@@ -2595,7 +2601,57 @@ def _load_whatsapp_auto_reply_state(session: dict) -> tuple[dict, datetime] | No
     return state, welcome_time
 
 
-def _general_whatsapp_text_action(session: dict) -> dict:
+def _valid_whatsapp_customer_name(name: str) -> bool:
+    return 1 <= len(name) <= 200 and name != "عميل واتساب"
+
+
+async def _lookup_whatsapp_customer_name(sender: str, owner_id: str) -> Optional[str]:
+    if GOOGLE_CONTACTS_ENABLED or WHATSAPP_CUSTOMER_NAMES_ENABLED:
+        phone = canonical_phone(sender, whatsapp=True)
+        if WHATSAPP_CUSTOMER_NAMES_ENABLED and phone != sender:
+            raise ValueError("Invalid WhatsApp sender phone")
+        if phone:
+            contacts = await _execute_db_query(
+                supabase_admin.table("merchant_contacts").select("display_name")
+                .eq("owner_id", owner_id).eq("phone", phone)
+                .eq("is_ambiguous", False).limit(1)
+            )
+            if WHATSAPP_CUSTOMER_NAMES_ENABLED and not isinstance(contacts.data, list):
+                raise RuntimeError("Invalid WhatsApp contact lookup response")
+            if contacts.data:
+                contact_name = contacts.data[0].get("display_name")
+                if (
+                    isinstance(contact_name, str)
+                    and contact_name.strip()
+                    and (
+                        not WHATSAPP_CUSTOMER_NAMES_ENABLED
+                        or _valid_whatsapp_customer_name(contact_name.strip())
+                    )
+                ):
+                    return contact_name.strip()
+    customers = await _execute_db_query(
+        supabase_admin.table("orders").select("customer_name")
+        .eq("owner_id", owner_id).eq("customer_phone", sender)
+        .not_.eq("customer_name", "عميل واتساب")
+        .order("created_at", desc=True).limit(1)
+    )
+    if WHATSAPP_CUSTOMER_NAMES_ENABLED and not isinstance(customers.data, list):
+        raise RuntimeError("Invalid WhatsApp order lookup response")
+    if customers.data:
+        order_name = customers.data[0].get("customer_name")
+        if (
+            isinstance(order_name, str)
+            and order_name.strip()
+            and (
+                not WHATSAPP_CUSTOMER_NAMES_ENABLED
+                or _valid_whatsapp_customer_name(order_name.strip())
+            )
+        ):
+            return order_name.strip()
+    return None
+
+
+async def _general_whatsapp_text_action(sender: str, session: dict) -> dict:
     now = datetime.now(timezone.utc)
     loaded_state = _load_whatsapp_auto_reply_state(session)
     if loaded_state is None:
@@ -2604,6 +2660,23 @@ def _general_whatsapp_text_action(session: dict) -> dict:
             "followup_sent_within_cooldown": False,
         }
         text = WHATSAPP_AUTO_REPLY_WELCOME_MESSAGE
+        if WHATSAPP_CUSTOMER_NAMES_ENABLED:
+            settings = await _execute_db_query(
+                supabase_admin.table("store_settings").select("owner_id").limit(2)
+            )
+            if (
+                not isinstance(settings.data, list)
+                or len(settings.data) != 1
+                or not isinstance(settings.data[0], dict)
+                or not isinstance(settings.data[0].get("owner_id"), str)
+                or not settings.data[0]["owner_id"].strip()
+            ):
+                raise RuntimeError("WhatsApp greeting requires one store owner")
+            name = await _lookup_whatsapp_customer_name(
+                sender, settings.data[0]["owner_id"]
+            )
+            if name:
+                text = text.replace("أهلاً بك في", f"أهلاً بك يا {name} في", 1)
     else:
         previous_state, welcome_time = loaded_state
         state = dict(previous_state)
@@ -3167,10 +3240,18 @@ def advance_whatsapp_order_details(session: dict, text: str) -> dict:
     session = dict(session)
     if session.get("step") == "name":
         name = text.strip()
-        if not name:
+        if not name or (
+            WHATSAPP_CUSTOMER_NAMES_ENABLED and not _valid_whatsapp_customer_name(name)
+        ):
             return {"kind": "reply", "session_mode": "set", "session": session,
-                    "text": "أرسل اسمك فقط لإكمال الطلب."}
+                    "text": (
+                        "أرسل اسمك فقط لإكمال الطلب، بحد أقصى 200 حرف."
+                        if WHATSAPP_CUSTOMER_NAMES_ENABLED
+                        else "أرسل اسمك فقط لإكمال الطلب."
+                    )}
         session["customer_name"] = name
+        if WHATSAPP_CUSTOMER_NAMES_ENABLED:
+            session["customer_name_provided"] = True
         return {"kind": "order", "session_mode": "clear", "session": session}
 
     text = " ".join(filter(None, (session.pop("pending_details", ""), text.strip())))
@@ -3630,30 +3711,7 @@ async def start_whatsapp_product_order(
                     "مع تحيات متجر أسامة الصراحة للأزياء."
                 )}
     product = _flatten_product_type(product)
-    customer_name = None
-    if GOOGLE_CONTACTS_ENABLED:
-        phone = canonical_phone(sender, whatsapp=True)
-        if phone:
-            contacts = await _execute_db_query(
-                supabase_admin.table("merchant_contacts").select("display_name")
-                .eq("owner_id", product["owner_id"]).eq("phone", phone)
-                .eq("is_ambiguous", False).limit(1)
-            )
-            if contacts.data:
-                contact_name = contacts.data[0].get("display_name")
-                if isinstance(contact_name, str) and contact_name.strip():
-                    customer_name = contact_name.strip()
-    if not customer_name:
-        customers = await _execute_db_query(
-            supabase_admin.table("orders").select("customer_name")
-            .eq("owner_id", product["owner_id"]).eq("customer_phone", sender)
-            .not_.eq("customer_name", "عميل واتساب")
-            .order("created_at", desc=True).limit(1)
-        )
-        if customers.data:
-            order_name = customers.data[0].get("customer_name")
-            if isinstance(order_name, str) and order_name.strip():
-                customer_name = order_name.strip()
+    customer_name = await _lookup_whatsapp_customer_name(sender, product["owner_id"])
     session = {
         "owner_id": product["owner_id"], "product_id": product["id"],
         "product_type_id": product.get("product_type_id", 1),
@@ -4348,13 +4406,22 @@ async def process_whatsapp_text(sender: str, session: dict, text: str) -> dict:
 
     if session.get("step") == "awaiting_variant_order_name":
         customer_name = text.strip()
-        if not customer_name:
+        if not customer_name or (
+            WHATSAPP_CUSTOMER_NAMES_ENABLED
+            and not _valid_whatsapp_customer_name(customer_name)
+        ):
             return {
                 "kind": "reply", "session_mode": "set", "session": session,
-                "text": "أرسل اسمك لإكمال الحجز، أو أرسل «إلغاء».",
+                "text": (
+                    "أرسل اسمك لإكمال الحجز، بحد أقصى 200 حرف، أو أرسل «إلغاء»."
+                    if WHATSAPP_CUSTOMER_NAMES_ENABLED
+                    else "أرسل اسمك لإكمال الحجز، أو أرسل «إلغاء»."
+                ),
             }
         named_session = dict(session)
         named_session["customer_name"] = customer_name
+        if WHATSAPP_CUSTOMER_NAMES_ENABLED:
+            named_session["customer_name_provided"] = True
         named_session.pop("step", None)
         return {
             "kind": "order", "session_mode": "clear", "session": named_session,
@@ -4452,7 +4519,7 @@ async def process_whatsapp_text(sender: str, session: dict, text: str) -> dict:
 
     if session.get("product_id"):
         return advance_whatsapp_order_details(session, text)
-    return _general_whatsapp_text_action(session)
+    return await _general_whatsapp_text_action(sender, session)
 
     intent = analysis["intent"]
     extracted = analysis["extracted"]
@@ -4677,9 +4744,13 @@ async def process_whatsapp_text(sender: str, session: dict, text: str) -> dict:
 
 def save_whatsapp_order(sender_phone: str, session: dict, message_id: str):
     rpc_name = (
-        "create_whatsapp_variant_order"
-        if session.get("whatsapp_variant_selection") is True
-        else "create_whatsapp_order"
+        "create_whatsapp_order_with_contact"
+        if WHATSAPP_CUSTOMER_NAMES_ENABLED
+        else (
+            "create_whatsapp_variant_order"
+            if session.get("whatsapp_variant_selection") is True
+            else "create_whatsapp_order"
+        )
     )
     result = supabase_admin.rpc(
         rpc_name,
@@ -5291,10 +5362,6 @@ async def receive_whatsapp_message(request: Request):
                     defer_auto_reply_state_commit = (
                         action["kind"] == "reply"
                         and action["session_mode"] == "set"
-                        and action.get("text") in {
-                            WHATSAPP_AUTO_REPLY_WELCOME_MESSAGE,
-                            WHATSAPP_AUTO_REPLY_BOOKING_GUIDANCE,
-                        }
                         and action["session"].get(WHATSAPP_AUTO_REPLY_STATE_KEY)
                             != session.get(WHATSAPP_AUTO_REPLY_STATE_KEY)
                     )
