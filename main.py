@@ -5915,13 +5915,13 @@ def update_order_status(
                 "غير محدد - طلب عبر واتساب",
                 "مبيع مباشر من المعرض",
             }
-            or data.delivery_reviewed is None
+            or data.delivery_reviewed is not True
             or data.delivery_city_id is None
             or not 1 <= data.delivery_city_id <= 32767
         ):
             raise HTTPException(
                 status_code=422,
-                detail="أدخل عنوان التوصيل واختر المحافظة وحدد حالة المراجعة.",
+                detail="أدخل عنوان التوصيل واختر المحافظة وفعّل مراجعة الطلب.",
             )
         rpc_name = "transition_order_to_out_for_delivery_with_city"
         rpc_params = {
@@ -5977,6 +5977,11 @@ def update_order_status(
             raise HTTPException(
                 status_code=422,
                 detail="عنوان التوصيل غير صالح أو بيانات المراجعة غير مكتملة.",
+            ) from e
+        if "DELIVERY_REVIEW_REQUIRED" in str(e):
+            raise HTTPException(
+                status_code=422,
+                detail="فعّل مربع مراجعة الطلب قبل نقله إلى قيد التوصيل.",
             ) from e
         if "INVALID_DELIVERY_DATA" in str(e):
             raise HTTPException(
