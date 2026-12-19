@@ -38,7 +38,7 @@ import qrcode
 from PIL import Image, ImageDraw, ImageFont, UnidentifiedImageError
 import httpx
 import cv2
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from time import perf_counter
 import numpy as np
 import arabic_reshaper
@@ -2557,6 +2557,109 @@ WHATSAPP_AUTO_REPLY_PAUSED_MESSAGE = (
     "نعتذر لك 🌷 نظام الحجز في متجر أسامة الصراحة للأزياء متوقف مؤقتاً "
     "لإجراء بعض التحديثات، وسنعود لخدمتك قريباً. شكراً لتفهمك."
 )
+WHATSAPP_AUTO_REPLY_STATE_KEY = "_whatsapp_auto_reply_state"
+WHATSAPP_AUTO_REPLY_WELCOME_MESSAGE = (
+    "أهلاً بك في متجر أسامة الصراحة للأزياء 🌷\n"
+    "لبدء الحجز، أرسل صورة واضحة للمنتج وتأكد من ظهور الباركود أسفل الصورة.\n"
+    "بعد قراءة الباركود، سنعرض لك الخيارات المتاحة للمنتج الذي اخترته."
+)
+WHATSAPP_AUTO_REPLY_BOOKING_GUIDANCE = (
+    "هذا الرقم مخصص للحجوزات. إذا أردت المساعدة في إتمام حجز، "
+    "كل ما عليك هو إرسال صورة واضحة للمنتج يظهر فيها الباركود، "
+    "وسنساعدك في إكمال الحجز.\n"
+    "للتواصل أو الاستفسار: 772955775"
+)
+
+
+def _load_whatsapp_auto_reply_state(session: dict) -> tuple[dict, datetime] | None:
+    state = session.get(WHATSAPP_AUTO_REPLY_STATE_KEY)
+    if state is None:
+        return None
+    if not isinstance(state, dict):
+        raise RuntimeError("Invalid WhatsApp auto-reply state")
+    welcome_sent_at = state.get("welcome_sent_at")
+    followup_sent_within_cooldown = state.get(
+        "followup_sent_within_cooldown"
+    )
+    if (
+        not isinstance(welcome_sent_at, str)
+        or type(followup_sent_within_cooldown) is not bool
+    ):
+        raise RuntimeError("Invalid WhatsApp auto-reply state")
+    try:
+        welcome_time = datetime.fromisoformat(welcome_sent_at)
+    except ValueError as error:
+        raise RuntimeError("Invalid WhatsApp auto-reply timestamp") from error
+    if welcome_time.tzinfo is None:
+        raise RuntimeError("WhatsApp auto-reply timestamp must include a timezone")
+    return state, welcome_time
+
+
+def _general_whatsapp_text_action(session: dict) -> dict:
+    now = datetime.now(timezone.utc)
+    loaded_state = _load_whatsapp_auto_reply_state(session)
+    if loaded_state is None:
+        state = {
+            "welcome_sent_at": now.isoformat(),
+            "followup_sent_within_cooldown": False,
+        }
+        text = WHATSAPP_AUTO_REPLY_WELCOME_MESSAGE
+    else:
+        previous_state, welcome_time = loaded_state
+        state = dict(previous_state)
+        if now - welcome_time < timedelta(minutes=2):
+            if state["followup_sent_within_cooldown"]:
+                return {"kind": "ignore", "session_mode": "keep"}
+            state["followup_sent_within_cooldown"] = True
+        text = WHATSAPP_AUTO_REPLY_BOOKING_GUIDANCE
+
+    next_session = dict(session)
+    next_session[WHATSAPP_AUTO_REPLY_STATE_KEY] = state
+    return {
+        "kind": "reply",
+        "session_mode": "set",
+        "session": next_session,
+        "text": text,
+    }
+
+
+def _preserve_whatsapp_auto_reply_state(session: dict, action: dict) -> dict:
+    loaded_state = _load_whatsapp_auto_reply_state(session)
+    if loaded_state is None:
+        return action
+
+    state = loaded_state[0]
+    preserved = dict(action)
+    if preserved.get("session_mode") == "set":
+        next_session = preserved.get("session")
+        if not isinstance(next_session, dict):
+            raise RuntimeError("WhatsApp action is missing its session")
+        next_session = dict(next_session)
+        next_session.setdefault(WHATSAPP_AUTO_REPLY_STATE_KEY, state)
+        preserved["session"] = next_session
+    elif preserved.get("session_mode") == "clear":
+        if preserved.get("kind") == "order":
+            next_session = preserved.get("next_session")
+            if next_session is None:
+                next_session = {}
+            if not isinstance(next_session, dict):
+                raise RuntimeError("Invalid next WhatsApp session")
+            next_session = dict(next_session)
+            next_session.setdefault(WHATSAPP_AUTO_REPLY_STATE_KEY, state)
+            preserved["next_session"] = next_session
+        else:
+            preserved["session_mode"] = "set"
+            preserved["session"] = {
+                WHATSAPP_AUTO_REPLY_STATE_KEY: state,
+            }
+    return preserved
+
+
+def _whatsapp_auto_reply_state_only(session: dict) -> dict | None:
+    loaded_state = _load_whatsapp_auto_reply_state(session)
+    if loaded_state is None:
+        return None
+    return {WHATSAPP_AUTO_REPLY_STATE_KEY: loaded_state[0]}
 
 
 async def whatsapp_auto_reply_enabled() -> bool:
@@ -4349,14 +4452,7 @@ async def process_whatsapp_text(sender: str, session: dict, text: str) -> dict:
 
     if session.get("product_id"):
         return advance_whatsapp_order_details(session, text)
-    return {
-        "kind": "reply", "session_mode": "keep",
-        "text": (
-            "أهلاً بك في متجر أسامة الصراحة للأزياء 🌷\n"
-            "لبدء الحجز، أرسل صورة واضحة للمنتج وتأكد من ظهور الباركود أسفل الصورة.\n"
-            "بعد قراءة الباركود، سنعرض لك الخيارات المتاحة للمنتج الذي اخترته."
-        ),
-    }
+    return _general_whatsapp_text_action(session)
 
     intent = analysis["intent"]
     extracted = analysis["extracted"]
@@ -5156,6 +5252,10 @@ async def receive_whatsapp_message(request: Request):
                     else:
                         continue
 
+                    action = _preserve_whatsapp_auto_reply_state(session, action)
+                    if action["kind"] == "ignore":
+                        continue
+
                     if action["kind"] == "invoice":
                         try:
                             invoice_result = await prepare_customer_invoice(
@@ -5188,12 +5288,34 @@ async def receive_whatsapp_message(request: Request):
                         )
                         continue
 
+                    defer_auto_reply_state_commit = (
+                        action["kind"] == "reply"
+                        and action["session_mode"] == "set"
+                        and action.get("text") in {
+                            WHATSAPP_AUTO_REPLY_WELCOME_MESSAGE,
+                            WHATSAPP_AUTO_REPLY_BOOKING_GUIDANCE,
+                        }
+                        and action["session"].get(WHATSAPP_AUTO_REPLY_STATE_KEY)
+                            != session.get(WHATSAPP_AUTO_REPLY_STATE_KEY)
+                    )
                     if action["session_mode"] == "set":
                         USER_SESSIONS[sender_phone] = action["session"]
                     if action["kind"] == "reply":
                         if action["session_mode"] == "clear":
                             USER_SESSIONS.pop(sender_phone, None)
-                        await send_whatsapp_message(sender_phone, action["text"])
+                        sent = await send_whatsapp_message(
+                            sender_phone, action["text"]
+                        )
+                        if (
+                            defer_auto_reply_state_commit
+                            and not sent
+                            and USER_SESSIONS.get(sender_phone)
+                                == action["session"]
+                        ):
+                            if session:
+                                USER_SESSIONS[sender_phone] = session
+                            else:
+                                USER_SESSIONS.pop(sender_phone, None)
                         continue
                     session = action["session"]
 
@@ -5214,14 +5336,22 @@ async def receive_whatsapp_message(request: Request):
 
                     order_id = order_result["order_id"]
                     if not order_id:
-                        USER_SESSIONS.pop(sender_phone, None)
+                        reply_state = _whatsapp_auto_reply_state_only(session)
+                        if reply_state is None:
+                            USER_SESSIONS.pop(sender_phone, None)
+                        else:
+                            USER_SESSIONS[sender_phone] = reply_state
                         await send_whatsapp_message(
                             sender_phone,
                             "عذراً، الكمية المطلوبة لم تعد متوفرة. أرسل صورة المنتج للتحقق مجدداً.",
                         )
                         continue
 
-                    USER_SESSIONS.pop(sender_phone, None)
+                    reply_state = _whatsapp_auto_reply_state_only(session)
+                    if reply_state is None:
+                        USER_SESSIONS.pop(sender_phone, None)
+                    else:
+                        USER_SESSIONS[sender_phone] = reply_state
                     if order_result["manual_stock_deduction"]:
                         confirmation = (
                             f"تم تسجيل طلبك يا {session['customer_name']}، والكمية {order_result['quantity']}. "
@@ -5740,6 +5870,16 @@ def _delivery_batch_error_response(error: Exception) -> HTTPException:
         return HTTPException(
             status_code=409,
             detail="يجب أن تكون جميع الطلبات للعميل نفسه.",
+        )
+    if "DELIVERY_LOCATION_MISMATCH" in error_text:
+        return HTTPException(
+            status_code=409,
+            detail="يجب أن تكون جميع الطلبات للمحافظة والعنوان نفسيهما.",
+        )
+    if "DELIVERY_CITY_REQUIRED" in error_text:
+        return HTTPException(
+            status_code=409,
+            detail="تعذر إكمال التوصيل لعدم تحديد محافظة الطلب.",
         )
     if "DELIVERY_REQUEST_ID_REUSED" in error_text:
         return HTTPException(
