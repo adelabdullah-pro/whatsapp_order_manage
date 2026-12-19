@@ -5907,21 +5907,22 @@ def update_order_status(
     if data.new_status == "out_for_delivery":
         shipping_address = (data.shipping_address or "").strip()
         if (
-            not shipping_address
-            or len(shipping_address) > 1000
-            or shipping_address
-            in {
+            len(shipping_address) > 1000
+            or (
+                shipping_address
+                in {
                 "غير محدد",
                 "غير محدد - طلب عبر واتساب",
                 "مبيع مباشر من المعرض",
-            }
+                }
+            )
             or data.delivery_reviewed is not True
             or data.delivery_city_id is None
             or not 1 <= data.delivery_city_id <= 32767
         ):
             raise HTTPException(
                 status_code=422,
-                detail="أدخل عنوان التوصيل واختر المحافظة وفعّل مراجعة الطلب.",
+                detail="اختر المحافظة وفعّل مراجعة الطلب، وأدخل عنواناً صالحاً إن توفر.",
             )
         rpc_name = "transition_order_to_out_for_delivery_with_city"
         rpc_params = {
