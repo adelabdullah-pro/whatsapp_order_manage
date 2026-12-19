@@ -5787,7 +5787,7 @@ def create_manual_order(
         "customer_name": customer_name,
         "customer_phone": customer_phone,
         "source": "whatsapp",
-        "status": "pending",
+        "status": "processing",
         "payment_status": "unpaid",
         "paid_at": None,
         "subtotal": subtotal,
