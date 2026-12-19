@@ -129,12 +129,17 @@ def _continue_pending_product(action: dict, session: dict) -> dict:
     next_text = pending[0]["text"]
     if (
         action.get("kind") == "order"
-        and not next_session.get("customer_name")
+        and (
+            not next_session.get("customer_name")
+            or action["session"].get("customer_name_provided") is True
+        )
         and action["session"].get("customer_name")
         and action["session"].get("owner_id")
         and action["session"].get("owner_id") == next_session.get("owner_id")
     ):
         next_session["customer_name"] = action["session"]["customer_name"]
+        if action["session"].get("customer_name_provided") is True:
+            next_session["customer_name_provided"] = True
         if next_session.get("step") == "name":
             next_session["step"] = "details"
             next_session.pop("awaiting_detail", None)
@@ -526,9 +531,14 @@ async def process_claim(
                 "finish_whatsapp_image_forward_message"
                 if action.get("forward_media_id")
                 else (
-                    "finish_whatsapp_action"
-                    if action.get("kind") in {"interactive", "order"}
-                    else "finish_whatsapp_message"
+                    "finish_whatsapp_order_with_contact"
+                    if action.get("kind") == "order"
+                    and main.WHATSAPP_CUSTOMER_NAMES_ENABLED
+                    else (
+                        "finish_whatsapp_action"
+                        if action.get("kind") in {"interactive", "order"}
+                        else "finish_whatsapp_message"
+                    )
                 )
             )
             completed = await rpc(finish_rpc, {**params, "p_action": action})
