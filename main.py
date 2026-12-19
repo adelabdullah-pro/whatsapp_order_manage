@@ -175,6 +175,12 @@ _customer_names_setting = os.getenv(
 if _customer_names_setting not in {"true", "false"}:
     raise RuntimeError("WHATSAPP_CUSTOMER_NAMES_ENABLED must be true or false")
 WHATSAPP_CUSTOMER_NAMES_ENABLED = _customer_names_setting == "true"
+_image_failure_alerts_setting = os.getenv(
+    "WHATSAPP_IMAGE_FAILURE_ALERTS_ENABLED", "false"
+).strip().lower()
+if _image_failure_alerts_setting not in {"true", "false"}:
+    raise RuntimeError("WHATSAPP_IMAGE_FAILURE_ALERTS_ENABLED must be true or false")
+WHATSAPP_IMAGE_FAILURE_ALERTS_ENABLED = _image_failure_alerts_setting == "true"
 
 
 # ==================== نماذج البيانات ====================
@@ -2753,11 +2759,18 @@ async def whatsapp_auto_reply_enabled() -> bool:
     return enabled
 
 
-async def whatsapp_image_forward_action(
-    media_id: str | None, customer_name: str | None = None,
-) -> dict:
-    if not isinstance(media_id, str) or not media_id.strip():
-        raise WhatsAppForwardingConfigurationError("WhatsApp image media ID is missing")
+WHATSAPP_INVALID_IMAGE_MESSAGE = (
+    "تعذر قراءة الصورة، وسنحاول إحالتها للمتجر للمراجعة. 🌷"
+)
+WHATSAPP_UNREADABLE_QR_MESSAGE = (
+    "تعذر التعرف على المنتج، وسنحاول إحالة الصورة للمتجر للمراجعة. 🌷"
+)
+WHATSAPP_IMAGE_FORWARD_FAILURE_MESSAGE = (
+    "تعذر تأكيد تحويل الصورة للمتجر حالياً."
+)
+
+
+async def whatsapp_forwarding_phone() -> str:
     result = await _execute_db_query(
         supabase_admin.table("store_settings").select("phone").limit(2)
     )
@@ -2781,6 +2794,27 @@ async def whatsapp_image_forward_action(
         merchant_phone = merchant_phone[2:]
     if not re.fullmatch(r"[1-9][0-9]{7,14}", merchant_phone):
         raise WhatsAppForwardingConfigurationError("Store phone is invalid")
+    return merchant_phone
+
+
+def whatsapp_image_failure_owner_text(sender: str, customer_name: str | None) -> str:
+    name = (
+        customer_name.strip()
+        if isinstance(customer_name, str) and customer_name.strip()
+        else "غير معروف"
+    )
+    return (
+        "تعذر تأكيد تحويل صورة منتج.\n"
+        f"اسم العميل: {name}\nرقم العميل: {sender}"
+    )
+
+
+async def whatsapp_image_forward_action(
+    media_id: str | None, customer_name: str | None = None,
+) -> dict:
+    if not isinstance(media_id, str) or not media_id.strip():
+        raise WhatsAppForwardingConfigurationError("WhatsApp image media ID is missing")
+    merchant_phone = await whatsapp_forwarding_phone()
     forwarded_name = (
         customer_name.strip()
         if isinstance(customer_name, str) and customer_name.strip()
@@ -2799,12 +2833,64 @@ async def whatsapp_image_forward_action(
     }
 
 
+async def whatsapp_failed_image_action(
+    sender: str, media_id: str | None, session: dict, text: str,
+) -> dict:
+    customer_name = session.get("customer_name")
+    phone = await whatsapp_forwarding_phone()
+    action = {
+        "kind": "reply",
+        "session_mode": "keep",
+        "text": text if isinstance(media_id, str) and media_id.strip()
+        else WHATSAPP_IMAGE_FORWARD_FAILURE_MESSAGE,
+        "image_alert_phone": phone,
+        "image_alert_text": whatsapp_image_failure_owner_text(sender, customer_name),
+        "image_failure_text": WHATSAPP_IMAGE_FORWARD_FAILURE_MESSAGE,
+    }
+    if isinstance(media_id, str) and media_id.strip():
+        action.update({
+            "forward_media_id": media_id,
+            "forward_phone": phone,
+            "forward_customer_name": (
+                customer_name.strip()
+                if isinstance(customer_name, str) and customer_name.strip()
+                else None
+            ),
+        })
+    return action
+
+
+async def notify_inline_failed_image(sender: str, action: dict) -> None:
+    if action.get("forward_media_id"):
+        try:
+            async with httpx.AsyncClient(timeout=30) as client:
+                await send_whatsapp_image(
+                    client, action["forward_phone"], action["forward_media_id"],
+                    sender, action.get("forward_customer_name"),
+                    require_confirmation=True,
+                )
+        except (httpx.HTTPError, RuntimeError, ValueError) as error:
+            whatsapp_text_log.error(
+                "WhatsApp image forwarding failed: %s", type(error).__name__
+            )
+        else:
+            if not await send_whatsapp_message(sender, action["text"]):
+                whatsapp_text_log.error("WhatsApp image reply delivery failed")
+            return
+    if not await send_whatsapp_message(sender, WHATSAPP_IMAGE_FORWARD_FAILURE_MESSAGE):
+        whatsapp_text_log.error("WhatsApp image failure reply delivery failed")
+    if not await send_whatsapp_message(action["image_alert_phone"], action["image_alert_text"]):
+        whatsapp_text_log.error("WhatsApp image owner alert delivery failed")
+
+
 async def send_whatsapp_image(
     client: httpx.AsyncClient,
     to_phone: str,
     media_id: str,
     sender: str,
     customer_name: str | None = None,
+    *,
+    require_confirmation: bool = False,
 ) -> None:
     if not WHATSAPP_TOKEN or not PHONE_NUMBER_ID:
         raise RuntimeError("WhatsApp sending is not configured")
@@ -2829,6 +2915,19 @@ async def send_whatsapp_image(
         },
     )
     response.raise_for_status()
+    if require_confirmation:
+        try:
+            payload = response.json()
+        except ValueError as error:
+            raise RuntimeError("WhatsApp returned an invalid image response") from error
+        messages = payload.get("messages") if isinstance(payload, dict) else None
+        if (
+            not isinstance(messages, list) or not messages
+            or not isinstance(messages[0], dict)
+            or not isinstance(messages[0].get("id"), str)
+            or not messages[0]["id"]
+        ):
+            raise RuntimeError("WhatsApp did not confirm image forwarding")
 
 
 # ==================== WhatsApp Webhook Routes ====================
@@ -5238,7 +5337,7 @@ async def receive_whatsapp_message(request: Request):
 
                     session = USER_SESSIONS.get(sender_phone, {})
                     if message.get("type") == "image":
-                        if session.get("product_id"):
+                        if session.get("product_id") and not WHATSAPP_IMAGE_FAILURE_ALERTS_ENABLED:
                             await send_whatsapp_message(
                                 sender_phone,
                                 "أكمل اختيار المنتج الحالي أو أرسل «إلغاء» قبل بدء منتج آخر.",
@@ -5249,11 +5348,45 @@ async def receive_whatsapp_message(request: Request):
                             barcode_value = await download_and_decode_whatsapp_image(image.get("id"))
                         except (httpx.HTTPError, ValueError, RuntimeError) as error:
                             print("WhatsApp image download failed:", type(error).__name__)
+                            if WHATSAPP_IMAGE_FAILURE_ALERTS_ENABLED:
+                                try:
+                                    failed_action = await whatsapp_failed_image_action(
+                                        sender_phone, image.get("id"), session,
+                                        WHATSAPP_INVALID_IMAGE_MESSAGE,
+                                    )
+                                except WhatsAppForwardingConfigurationError as config_error:
+                                    whatsapp_text_log.error(
+                                        "WhatsApp forwarding configuration error: %s",
+                                        str(config_error),
+                                    )
+                                    await send_whatsapp_message(
+                                        sender_phone, WHATSAPP_IMAGE_FORWARD_FAILURE_MESSAGE
+                                    )
+                                else:
+                                    await notify_inline_failed_image(sender_phone, failed_action)
+                                continue
                             await send_whatsapp_message(
                                 sender_phone, "تعذر تحميل الصورة حالياً، يرجى المحاولة لاحقاً."
                             )
                             continue
                         if not barcode_value:
+                            if WHATSAPP_IMAGE_FAILURE_ALERTS_ENABLED:
+                                try:
+                                    failed_action = await whatsapp_failed_image_action(
+                                        sender_phone, image.get("id"), session,
+                                        WHATSAPP_UNREADABLE_QR_MESSAGE,
+                                    )
+                                except WhatsAppForwardingConfigurationError as config_error:
+                                    whatsapp_text_log.error(
+                                        "WhatsApp forwarding configuration error: %s",
+                                        str(config_error),
+                                    )
+                                    await send_whatsapp_message(
+                                        sender_phone, WHATSAPP_IMAGE_FORWARD_FAILURE_MESSAGE
+                                    )
+                                else:
+                                    await notify_inline_failed_image(sender_phone, failed_action)
+                                continue
                             try:
                                 forward = await whatsapp_image_forward_action(
                                     image.get("id"), session.get("customer_name")
@@ -5279,6 +5412,12 @@ async def receive_whatsapp_message(request: Request):
                                 await send_whatsapp_message(sender_phone, forward["text"])
                             continue
 
+                        if session.get("product_id"):
+                            await send_whatsapp_message(
+                                sender_phone,
+                                "أكمل اختيار المنتج الحالي أو أرسل «إلغاء» قبل بدء منتج آخر.",
+                            )
+                            continue
                         action = await start_whatsapp_product_order(
                             sender_phone, barcode_value, image.get("caption", ""),
                             session.get("conversation_history"),
