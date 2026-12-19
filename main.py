@@ -5039,6 +5039,8 @@ class OrderStatusUpdate(BaseModel):
     new_status: str  # مثال: pending, processing, completed, net_warehouse, cancelled
     cancellation_reason: Optional[str] = None
     notes: Optional[str] = None
+    shipping_address: Optional[str] = None
+    delivery_reviewed: Optional[bool] = None
 
 
 class BasketStatusUpdate(BaseModel):
@@ -5415,17 +5417,46 @@ def update_order_status(
 ):
     if data.new_status == "new":
         raise HTTPException(status_code=422, detail="حالة الطلب جديد لم تعد متاحة")
+    if data.new_status == "out_for_delivery":
+        shipping_address = (data.shipping_address or "").strip()
+        if (
+            not shipping_address
+            or len(shipping_address) > 1000
+            or shipping_address
+            in {
+                "غير محدد",
+                "غير محدد - طلب عبر واتساب",
+                "مبيع مباشر من المعرض",
+            }
+            or data.delivery_reviewed is None
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail="أدخل عنوان توصيل صالحاً وحدد حالة مراجعة الطلب.",
+            )
+        rpc_name = "transition_order_to_out_for_delivery"
+        rpc_params = {
+            "p_order_id": order_id,
+            "p_owner_id": user_id,
+            "p_shipping_address": shipping_address,
+            "p_delivery_reviewed": data.delivery_reviewed,
+        }
+    else:
+        if data.shipping_address is not None or data.delivery_reviewed is not None:
+            raise HTTPException(
+                status_code=422,
+                detail="بيانات التوصيل مسموحة فقط عند نقل الطلب إلى قيد التوصيل.",
+            )
+        rpc_name = "transition_order_status"
+        rpc_params = {
+            "p_order_id": order_id,
+            "p_owner_id": user_id,
+            "p_new_status": data.new_status,
+            "p_cancellation_reason": data.cancellation_reason or "",
+            "p_notes": data.notes or "",
+        }
     try:
-        result = supabase_admin.rpc(
-            "transition_order_status",
-            {
-                "p_order_id": order_id,
-                "p_owner_id": user_id,
-                "p_new_status": data.new_status,
-                "p_cancellation_reason": data.cancellation_reason or "",
-                "p_notes": data.notes or "",
-            },
-        ).execute().data
+        result = supabase_admin.rpc(rpc_name, rpc_params).execute().data
         if isinstance(result, list) and result:
             result = result[0]
         if not isinstance(result, dict):
@@ -5447,6 +5478,11 @@ def update_order_status(
             raise HTTPException(
                 status_code=422,
                 detail="لا يمكن نقل الطلب من حالته الحالية إلى الحالة المختارة.",
+            ) from e
+        if "INVALID_DELIVERY_ADDRESS" in str(e):
+            raise HTTPException(
+                status_code=422,
+                detail="عنوان التوصيل غير صالح أو بيانات المراجعة غير مكتملة.",
             ) from e
         if "ARCHIVED_PRODUCT_ORDER" in str(e):
             raise HTTPException(
