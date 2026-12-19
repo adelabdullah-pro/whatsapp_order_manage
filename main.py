@@ -3120,10 +3120,9 @@ def advance_whatsapp_order_details(session: dict, text: str) -> dict:
 WHATSAPP_LIST_MAX_ROWS = 10
 WHATSAPP_LIST_TITLE_MAX_LENGTH = 24
 WHATSAPP_LIST_DESCRIPTION_MAX_LENGTH = 72
-WHATSAPP_PRODUCT_GREETING = (
-    "أهلاً وسهلاً بك في متجر أسامة الصراحة للأزياء 🌷\n"
-    "اختر من القائمة الخيار الذي ترغب بحجزه."
-)
+WHATSAPP_REPLY_BUTTON_MAX_OPTIONS = 3
+WHATSAPP_REPLY_BUTTON_TITLE_MAX_LENGTH = 20
+WHATSAPP_PRODUCT_GREETING = "أهلاً وسهلاً بك في متجر أسامة الصراحة للأزياء 🌷"
 
 
 def _whatsapp_variant_row(
@@ -3172,6 +3171,13 @@ def build_whatsapp_variant_menu(session: dict) -> tuple[dict, list[str], dict[st
         return None
     if len(variants) > WHATSAPP_LIST_MAX_ROWS:
         return None
+    selected_items = session.get("selected_items", [])
+    if not isinstance(selected_items, list) or any(
+        not isinstance(item, dict) or not isinstance(item.get("variant_id"), str)
+        for item in selected_items
+    ):
+        return None
+    selected_variant_ids = {item["variant_id"] for item in selected_items}
     show_stock = session.get("show_stock_in_whatsapp") is True
     mode = str(session.get("measurement_mode") or "weight")
     rows = []
@@ -3183,7 +3189,10 @@ def build_whatsapp_variant_menu(session: dict) -> tuple[dict, list[str], dict[st
         stock = variant.get("stock_qty")
         if type(stock) is not int or stock < 0:
             return None
-        if stock == 0:
+        variant_id = variant.get("id")
+        if stock == 0 or (
+            isinstance(variant_id, str) and variant_id in selected_variant_ids
+        ):
             continue
         row_and_label = _whatsapp_variant_row(
             variant, len(rows) + 1, mode, show_stock
@@ -3201,20 +3210,177 @@ def build_whatsapp_variant_menu(session: dict) -> tuple[dict, list[str], dict[st
     if isinstance(customer_name, str) and customer_name.strip():
         greeting = (
             f"أهلاً {customer_name.strip()}، يسعدنا خدمتك في متجر "
-            "أسامة الصراحة للأزياء 🌷\nاختر من القائمة الخيار الذي ترغب بحجزه."
+            "أسامة الصراحة للأزياء 🌷"
         )
-    interactive = {
-        "type": "list",
-        "body": {"text": greeting},
-        "action": {
-            "button": "عرض الخيارات",
-            "sections": [{"title": "الخيارات المتاحة", "rows": rows}],
-        },
-    }
+    product_name = session.get("product_name")
+    if isinstance(product_name, str) and product_name.strip():
+        greeting += f"\nالمنتج: {product_name.strip()}"
+
+    if len(rows) <= WHATSAPP_REPLY_BUTTON_MAX_OPTIONS:
+        greeting += "\nاختر الخيار المناسب من الأزرار أدناه."
+        button_titles = [row["title"] for row in rows]
+        use_numbered_titles = (
+            any(
+                len(title) > WHATSAPP_REPLY_BUTTON_TITLE_MAX_LENGTH
+                for title in button_titles
+            )
+            or len(set(button_titles)) != len(button_titles)
+        )
+        if use_numbered_titles:
+            button_titles = [f"الخيار {index}" for index in range(1, len(rows) + 1)]
+        if use_numbered_titles or any(row.get("description") for row in rows):
+            greeting += "\n" + "\n".join(
+                f"{index}. {row['title']}"
+                + (f" — {row['description']}" if row.get("description") else "")
+                for index, row in enumerate(rows, start=1)
+            )
+        interactive = {
+            "type": "button",
+            "body": {"text": greeting},
+            "action": {
+                "buttons": [
+                    {
+                        "type": "reply",
+                        "reply": {"id": row["id"], "title": title},
+                    }
+                    for row, title in zip(rows, button_titles)
+                ],
+            },
+        }
+    else:
+        greeting += "\nاختر من قائمة الخيارات المتاحة."
+        interactive = {
+            "type": "list",
+            "body": {"text": greeting},
+            "action": {
+                "button": "عرض الخيارات",
+                "sections": [{"title": "الخيارات المتاحة", "rows": rows}],
+            },
+        }
     return interactive, offered_variant_ids, variant_labels
 
 
+def _whatsapp_variant_action_prompt(session: dict) -> dict:
+    selected_items = session.get("selected_items")
+    if not isinstance(selected_items, list) or not selected_items:
+        raise RuntimeError("WhatsApp variant order has no selected items")
+    selected_ids = {
+        item["variant_id"] for item in selected_items
+        if isinstance(item, dict) and isinstance(item.get("variant_id"), str)
+    }
+    variants = session.get("product_variants")
+    has_remaining_options = isinstance(variants, list) and any(
+        isinstance(variant, dict)
+        and isinstance(variant.get("id"), str)
+        and variant["id"] not in selected_ids
+        and type(variant.get("stock_qty")) is int
+        and variant["stock_qty"] > 0
+        for variant in variants
+    )
+    next_session = dict(session)
+    next_session["step"] = "awaiting_variant_action"
+    buttons = []
+    if has_remaining_options:
+        buttons.append({
+            "type": "reply",
+            "reply": {"id": "add_variant", "title": "إضافة مقاس"},
+        })
+    buttons.append({
+        "type": "reply",
+        "reply": {"id": "finish_variant_order", "title": "إنهاء الطلب"},
+    })
+    latest = selected_items[-1]
+    latest_label = latest.get("label") if isinstance(latest, dict) else None
+    latest_quantity = latest.get("quantity") if isinstance(latest, dict) else None
+    selection_text = (
+        f"تم تسجيل {latest_label or 'الخيار المحدد'} بكمية {latest_quantity}."
+    )
+    if has_remaining_options:
+        selection_text += " هل ترغب بإضافة مقاس آخر أم إنهاء الطلب؟"
+    else:
+        selection_text += " لا توجد خيارات أخرى متاحة؛ يمكنك إنهاء الطلب."
+    return {
+        "kind": "interactive",
+        "session_mode": "set",
+        "session": next_session,
+        "interactive": {
+            "type": "button",
+            "body": {"text": selection_text},
+            "action": {"buttons": buttons},
+        },
+    }
+
+
+def _finish_whatsapp_variant_order(session: dict) -> dict:
+    selected_items = session.get("selected_items")
+    if not isinstance(selected_items, list) or not selected_items:
+        return {
+            "kind": "reply", "session_mode": "keep",
+            "text": "اختر مقاساً واحداً على الأقل قبل إنهاء الطلب.",
+        }
+    next_session = dict(session)
+    next_session.pop("step", None)
+    next_session.pop("awaiting_detail", None)
+    next_session.pop("last_detail_question", None)
+    next_session.pop("variant_id", None)
+    next_session.pop("selected_variant_snapshot", None)
+    next_session.pop("selected_variant_stock_qty", None)
+    if not next_session.get("customer_name"):
+        next_session["step"] = "awaiting_variant_order_name"
+        return {
+            "kind": "reply", "session_mode": "set", "session": next_session,
+            "text": "ما اسمك لإكمال حجز الخيارات المحددة؟",
+        }
+    return {
+        "kind": "order", "session_mode": "clear", "session": next_session,
+    }
+
+
 def process_whatsapp_interactive_reply(session: dict, interactive: Any) -> dict:
+    if session.get("step") == "awaiting_variant_action":
+        selection = (
+            interactive.get("button_reply")
+            if isinstance(interactive, dict)
+            and interactive.get("type") == "button_reply"
+            else None
+        )
+        action_id = selection.get("id") if isinstance(selection, dict) else None
+        if action_id == "finish_variant_order":
+            return _finish_whatsapp_variant_order(session)
+        if action_id == "add_variant":
+            menu = build_whatsapp_variant_menu(session)
+            if menu is None:
+                next_session = dict(session)
+                next_session["step"] = "awaiting_variant_action"
+                return {
+                    "kind": "interactive", "session_mode": "set",
+                    "session": next_session,
+                    "interactive": {
+                        "type": "button",
+                        "body": {
+                            "text": "لا توجد خيارات أخرى متاحة حالياً. يمكنك إنهاء الطلب."
+                        },
+                        "action": {"buttons": [{
+                            "type": "reply",
+                            "reply": {
+                                "id": "finish_variant_order",
+                                "title": "إنهاء الطلب",
+                            },
+                        }]},
+                    },
+                }
+            interactive_menu, offered_ids, _ = menu
+            next_session = dict(session)
+            next_session["step"] = "awaiting_variant"
+            next_session["offered_variant_ids"] = offered_ids
+            return {
+                "kind": "interactive", "session_mode": "set",
+                "session": next_session, "interactive": interactive_menu,
+            }
+        return {
+            "kind": "reply", "session_mode": "set", "session": session,
+            "text": "اختر «إضافة مقاس» أو «إنهاء الطلب» من الأزرار.",
+        }
     if session.get("step") != "awaiting_variant" or not isinstance(interactive, dict):
         return {
             "kind": "reply", "session_mode": "keep",
@@ -3360,6 +3526,7 @@ async def start_whatsapp_product_order(
         return {"kind": "reply", "session_mode": "keep", "text": message}
     interactive, offered_ids, variant_labels = menu
     session["offered_variant_ids"] = offered_ids
+    session["all_offered_variant_ids"] = offered_ids
     session["variant_labels"] = variant_labels
     return {
         "kind": "interactive", "session_mode": "set",
@@ -4019,6 +4186,26 @@ async def process_whatsapp_text(sender: str, session: dict, text: str) -> dict:
             "text": "يرجى اختيار أحد الخيارات من القائمة المرسلة، أو أرسل «إلغاء».",
         }
 
+    if session.get("step") == "awaiting_variant_action":
+        return {
+            "kind": "reply", "session_mode": "set", "session": session,
+            "text": "اختر «إضافة مقاس» أو «إنهاء الطلب» من الأزرار، أو أرسل «إلغاء».",
+        }
+
+    if session.get("step") == "awaiting_variant_order_name":
+        customer_name = text.strip()
+        if not customer_name:
+            return {
+                "kind": "reply", "session_mode": "set", "session": session,
+                "text": "أرسل اسمك لإكمال الحجز، أو أرسل «إلغاء».",
+            }
+        named_session = dict(session)
+        named_session["customer_name"] = customer_name
+        named_session.pop("step", None)
+        return {
+            "kind": "order", "session_mode": "clear", "session": named_session,
+        }
+
     if session.get("step") == "awaiting_quantity":
         quantity = _parse_whatsapp_requested_quantity(text)
         if quantity is None:
@@ -4045,13 +4232,69 @@ async def process_whatsapp_text(sender: str, session: dict, text: str) -> dict:
         next_session = dict(session)
         next_session["quantity"] = quantity
         next_session.pop("awaiting_detail", None)
+        if next_session.get("whatsapp_variant_selection") is not True:
+            if not next_session.get("customer_name"):
+                return _whatsapp_detail_question(next_session, "name")
+            next_session.pop("step", None)
+            next_session.pop("last_detail_question", None)
+            return {
+                "kind": "order", "session_mode": "clear", "session": next_session,
+            }
+        selected_items = next_session.get("selected_items", [])
+        if not isinstance(selected_items, list) or any(
+            not isinstance(item, dict)
+            or not isinstance(item.get("variant_id"), str)
+            for item in selected_items
+        ):
+            raise RuntimeError("WhatsApp variant order has invalid selected items")
+        selected_variant_id = next_session.get("variant_id")
+        if (
+            not isinstance(selected_variant_id, str)
+            or any(
+                item["variant_id"] == selected_variant_id
+                for item in selected_items
+            )
+        ):
+            raise RuntimeError("WhatsApp variant order contains a duplicate selection")
+        all_offered_ids = next_session.get("all_offered_variant_ids")
+        if all_offered_ids is None:
+            all_offered_ids = next_session.get("offered_variant_ids")
+        if (
+            not isinstance(all_offered_ids, list)
+            or not all(isinstance(item, str) for item in all_offered_ids)
+            or len(set(all_offered_ids)) != len(all_offered_ids)
+            or selected_variant_id not in all_offered_ids
+            or any(item["variant_id"] not in all_offered_ids for item in selected_items)
+        ):
+            raise RuntimeError("WhatsApp variant order has invalid offered options")
+        next_session["all_offered_variant_ids"] = all_offered_ids
+        snapshot = next_session.get("selected_variant_snapshot")
+        labels = next_session.get("variant_labels")
+        if not isinstance(snapshot, dict) or not isinstance(labels, dict):
+            raise RuntimeError("WhatsApp variant order is missing its selection details")
+        label = labels.get(selected_variant_id)
+        if not isinstance(label, str):
+            raise RuntimeError("WhatsApp variant order is missing its selected label")
+        selected_items.append({
+            "variant_id": selected_variant_id,
+            "quantity": quantity,
+            "snapshot": snapshot,
+            "label": label,
+        })
+        next_session["selected_items"] = selected_items
+        next_session["items"] = [
+            {"variant_id": item["variant_id"], "quantity": item["quantity"]}
+            for item in selected_items
+        ]
+        next_session.pop("variant_id", None)
+        next_session.pop("selected_variant_snapshot", None)
+        next_session.pop("selected_variant_stock_qty", None)
+        action = _whatsapp_variant_action_prompt(next_session)
+        if len(selected_items) == len(next_session["all_offered_variant_ids"]):
+            return _finish_whatsapp_variant_order(next_session)
         if not next_session.get("customer_name"):
-            return _whatsapp_detail_question(next_session, "name")
-        next_session.pop("step", None)
-        next_session.pop("last_detail_question", None)
-        return {
-            "kind": "order", "session_mode": "clear", "session": next_session,
-        }
+            next_session["step"] = "awaiting_variant_action"
+        return action
 
     if session.get("product_id"):
         return advance_whatsapp_order_details(session, text)
