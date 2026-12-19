@@ -30,11 +30,12 @@ from fastapi import (
 )
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import UploadFile as StarletteUploadFile
 from pydantic import BaseModel, EmailStr, StrictInt
 from supabase import create_client, Client, ClientOptions
 from dotenv import load_dotenv
 import qrcode
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, UnidentifiedImageError
 import httpx
 import cv2
 from datetime import datetime, timezone
@@ -58,6 +59,7 @@ app = FastAPI(
 whatsapp_text_log = logging.getLogger("uvicorn.error.whatsapp_text")
 store_member_logger = logging.getLogger("uvicorn.error.store_members")
 push_notification_logger = logging.getLogger("uvicorn.error.push_notifications")
+order_delivery_logger = logging.getLogger("uvicorn.error.order_delivery")
 
 
 class BarcodeValidationError(HTTPException):
@@ -154,6 +156,11 @@ META_APP_SECRET = os.getenv("META_APP_SECRET")
 WHATSAPP_TOKEN = os.getenv("WHATSAPP_TOKEN")
 PHONE_NUMBER_ID = os.getenv("PHONE_NUMBER_ID")
 MAX_SCAN_IMAGE_BYTES = 10 * 1024 * 1024
+MAX_DELIVERY_PHOTO_COUNT = 5
+MAX_DELIVERY_PHOTO_BYTES = 8 * 1024 * 1024
+MAX_DELIVERY_BATCH_BYTES = 20 * 1024 * 1024
+MAX_DELIVERY_IMAGE_PIXELS = 25_000_000
+DELIVERY_PROOF_BUCKET = "order-delivery-proofs"
 _durable_queue_setting = os.getenv("WHATSAPP_DURABLE_QUEUE_ENABLED", "false").strip().lower()
 if _durable_queue_setting not in {"true", "false"}:
     raise RuntimeError("WHATSAPP_DURABLE_QUEUE_ENABLED must be true or false")
@@ -5224,6 +5231,421 @@ def get_order_delivery_cities(
         ) from error
 
 
+def _validate_delivery_proof_image(image_bytes: bytes, content_type: str) -> None:
+    expected_formats = {
+        "image/jpeg": "JPEG",
+        "image/png": "PNG",
+        "image/webp": "WEBP",
+    }
+    try:
+        with Image.open(io.BytesIO(image_bytes)) as image:
+            if (
+                image.format != expected_formats.get(content_type)
+                or image.width < 1
+                or image.height < 1
+                or image.width * image.height > MAX_DELIVERY_IMAGE_PIXELS
+            ):
+                raise ValueError("Invalid delivery proof image")
+            image.verify()
+    except (
+        UnidentifiedImageError,
+        OSError,
+        ValueError,
+        Image.DecompressionBombError,
+    ) as error:
+        raise HTTPException(
+            status_code=422,
+            detail="إحدى صور إثبات التوصيل غير صالحة.",
+        ) from error
+
+
+async def _read_delivery_batch_form(request: Request) -> tuple[
+    UUID, list[str], str, list[dict[str, Any]]
+]:
+    content_length = request.headers.get("content-length")
+    if content_length is not None:
+        try:
+            if int(content_length) > MAX_DELIVERY_BATCH_BYTES + 128 * 1024:
+                raise HTTPException(
+                    status_code=413,
+                    detail="إجمالي حجم صور الدفعة يتجاوز 20 ميغابايت.",
+                )
+        except ValueError as error:
+            raise HTTPException(
+                status_code=400,
+                detail="حجم طلب التوصيل غير صالح.",
+            ) from error
+    try:
+        form = await request.form(
+            max_files=MAX_DELIVERY_PHOTO_COUNT,
+            max_fields=3,
+            max_part_size=64 * 1024,
+        )
+    except Exception as error:
+        order_delivery_logger.warning(
+            "Delivery form parsing failed: %s", type(error).__name__
+        )
+        raise HTTPException(
+            status_code=400,
+            detail="بيانات دفعة التوصيل غير صالحة.",
+        ) from error
+
+    try:
+        if set(form.keys()) - {"request_id", "order_ids", "courier_name", "photos"}:
+            raise HTTPException(status_code=422, detail="حقول دفعة التوصيل غير صالحة.")
+        raw_request_id = form.get("request_id")
+        raw_order_ids = form.get("order_ids")
+        raw_courier_name = form.get("courier_name")
+        if not all(
+            isinstance(value, str)
+            for value in (raw_request_id, raw_order_ids, raw_courier_name)
+        ):
+            raise HTTPException(status_code=422, detail="بيانات دفعة التوصيل غير مكتملة.")
+
+        try:
+            request_id = UUID(raw_request_id)
+            decoded_order_ids = json.loads(raw_order_ids)
+            if (
+                not isinstance(decoded_order_ids, list)
+                or not decoded_order_ids
+                or len(decoded_order_ids) > 50
+                or any(not isinstance(value, str) for value in decoded_order_ids)
+            ):
+                raise ValueError("Invalid order IDs")
+            order_ids = [str(UUID(value)) for value in decoded_order_ids]
+        except (ValueError, TypeError, json.JSONDecodeError) as error:
+            raise HTTPException(
+                status_code=422,
+                detail="قائمة الطلبات أو معرّف العملية غير صالح.",
+            ) from error
+        if len(set(order_ids)) != len(order_ids):
+            raise HTTPException(
+                status_code=422,
+                detail="لا يمكن تكرار الطلب ضمن دفعة التوصيل.",
+            )
+
+        courier_name = raw_courier_name.strip()
+        if not courier_name or len(courier_name) > 100:
+            raise HTTPException(
+                status_code=422,
+                detail="اسم الموصل مطلوب وبحد أقصى 100 حرف.",
+            )
+
+        raw_photos = form.getlist("photos")
+        if not 1 <= len(raw_photos) <= MAX_DELIVERY_PHOTO_COUNT:
+            raise HTTPException(
+                status_code=422,
+                detail="يجب إرفاق صورة واحدة على الأقل وبحد أقصى خمس صور.",
+            )
+
+        photo_data = []
+        total_size = 0
+        for upload in raw_photos:
+            if not isinstance(upload, StarletteUploadFile):
+                raise HTTPException(
+                    status_code=422,
+                    detail="ملف إثبات التوصيل غير صالح.",
+                )
+            content_type = (upload.content_type or "").lower()
+            if content_type not in {"image/jpeg", "image/png", "image/webp"}:
+                raise HTTPException(
+                    status_code=422,
+                    detail="الصور المدعومة هي JPEG وPNG وWebP فقط.",
+                )
+            image_bytes = await upload.read(MAX_DELIVERY_PHOTO_BYTES + 1)
+            if not image_bytes or len(image_bytes) > MAX_DELIVERY_PHOTO_BYTES:
+                raise HTTPException(
+                    status_code=413,
+                    detail="يجب ألا يتجاوز حجم الصورة الواحدة 8 ميغابايت.",
+                )
+            total_size += len(image_bytes)
+            if total_size > MAX_DELIVERY_BATCH_BYTES:
+                raise HTTPException(
+                    status_code=413,
+                    detail="إجمالي حجم صور الدفعة يتجاوز 20 ميغابايت.",
+                )
+            await run_in_threadpool(
+                _validate_delivery_proof_image,
+                image_bytes,
+                content_type,
+            )
+            photo_data.append({
+                "bytes": image_bytes,
+                "content_type": content_type,
+                "size_bytes": len(image_bytes),
+                "sha256": hashlib.sha256(image_bytes).hexdigest(),
+            })
+        return request_id, order_ids, courier_name, photo_data
+    finally:
+        await form.close()
+
+
+async def _remove_delivery_proof_objects(paths: list[str]) -> None:
+    if not paths:
+        return
+    try:
+        await run_in_threadpool(
+            supabase_admin.storage.from_(DELIVERY_PROOF_BUCKET).remove,
+            paths,
+        )
+    except Exception as error:
+        order_delivery_logger.error(
+            "Delivery proof cleanup failed: %s", type(error).__name__
+        )
+
+
+def _delivery_batch_error_response(error: Exception) -> HTTPException:
+    error_text = str(error)
+    if "DELIVERY_ORDER_NOT_FOUND" in error_text:
+        return HTTPException(status_code=404, detail="أحد الطلبات غير موجود.")
+    if "DELIVERY_ORDER_NOT_ELIGIBLE" in error_text:
+        return HTTPException(
+            status_code=409,
+            detail="يجب أن تكون جميع الطلبات المختارة في حالة قيد التوصيل.",
+        )
+    if "DELIVERY_CUSTOMER_PHONE_REQUIRED" in error_text:
+        return HTTPException(
+            status_code=409,
+            detail="لا يوجد رقم واتساب صالح للعميل المرتبط بالطلب.",
+        )
+    if "DELIVERY_CUSTOMER_MISMATCH" in error_text:
+        return HTTPException(
+            status_code=409,
+            detail="يجب أن تكون جميع الطلبات للعميل نفسه.",
+        )
+    if "DELIVERY_REQUEST_ID_REUSED" in error_text:
+        return HTTPException(
+            status_code=409,
+            detail="معرّف العملية مستخدم لبيانات توصيل مختلفة.",
+        )
+    if "DELIVERY_MESSAGE_TOO_LONG" in error_text:
+        return HTTPException(
+            status_code=422,
+            detail="تفاصيل الطلبات أطول من الحد المسموح لرسالة WhatsApp.",
+        )
+    if any(
+        marker in error_text
+        for marker in (
+            "INVALID_DELIVERY_BATCH",
+            "DUPLICATE_DELIVERY_ORDER",
+            "DUPLICATE_DELIVERY_PHOTO",
+            "INVALID_DELIVERY_PHOTO",
+        )
+    ):
+        return HTTPException(status_code=422, detail="بيانات دفعة التوصيل غير صالحة.")
+    return HTTPException(
+        status_code=500,
+        detail="تعذر إكمال دفعة التوصيل. أعد المحاولة باستخدام العملية نفسها.",
+    )
+
+
+@app.get("/api/orders/{order_id}/delivery-batch-candidates")
+async def get_order_delivery_batch_candidates(
+    order_id: str,
+    user_id: str = Depends(require_store_permission("orders.change_status")),
+):
+    try:
+        order_id = str(UUID(order_id))
+    except ValueError as error:
+        raise HTTPException(
+            status_code=422,
+            detail="معرّف الطلب غير صالح.",
+        ) from error
+    try:
+        result = await _execute_db_query(
+            supabase_admin.rpc(
+                "list_order_delivery_candidates",
+                {"p_order_id": order_id, "p_owner_id": user_id},
+            )
+        )
+        data = result.data
+        if isinstance(data, list) and len(data) == 1:
+            data = data[0]
+        if (
+            not isinstance(data, dict)
+            or not isinstance(data.get("data"), list)
+            or not isinstance(data.get("has_more"), bool)
+        ):
+            raise RuntimeError("Invalid delivery candidate response")
+        return {"status": "success", **data}
+    except Exception as error:
+        response_error = _delivery_batch_error_response(error)
+        if response_error.status_code != 500:
+            raise response_error from error
+        order_delivery_logger.error(
+            "Delivery candidate lookup failed: %s", type(error).__name__
+        )
+        raise response_error from error
+
+
+@app.post("/api/orders/delivery-batches")
+async def create_order_delivery_batch(
+    request: Request,
+    user_id: str = Depends(require_store_permission("orders.change_status")),
+    access: StoreAccess = Depends(get_store_access),
+):
+    request_id, order_ids, courier_name, photos = await _read_delivery_batch_form(
+        request
+    )
+    payload_hash = hashlib.sha256(
+        json.dumps(
+            {
+                "order_ids": sorted(order_ids),
+                "courier_name": courier_name,
+                "photos": [photo["sha256"] for photo in photos],
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+
+    attempt_id = uuid4().hex
+    uploaded_paths = []
+    photo_records = []
+    extensions = {
+        "image/jpeg": "jpg",
+        "image/png": "png",
+        "image/webp": "webp",
+    }
+    try:
+        for index, photo in enumerate(photos, start=1):
+            object_path = (
+                f"{user_id}/{request_id}/{attempt_id}/"
+                f"{index}-{photo['sha256']}.{extensions[photo['content_type']]}"
+            )
+            await run_in_threadpool(
+                supabase_admin.storage.from_(DELIVERY_PROOF_BUCKET).upload,
+                object_path,
+                photo["bytes"],
+                file_options={"content-type": photo["content_type"]},
+            )
+            uploaded_paths.append(object_path)
+            photo_records.append({
+                "object_path": object_path,
+                "content_type": photo["content_type"],
+                "size_bytes": photo["size_bytes"],
+                "sha256": photo["sha256"],
+            })
+    except Exception as error:
+        await _remove_delivery_proof_objects(uploaded_paths)
+        order_delivery_logger.error(
+            "Delivery proof upload failed: %s", type(error).__name__
+        )
+        raise HTTPException(
+            status_code=503,
+            detail="تعذر رفع صور إثبات التوصيل. لم يتم تغيير حالة الطلبات.",
+        ) from error
+
+    rpc_params = {
+        "p_request_id": str(request_id),
+        "p_owner_id": user_id,
+        "p_created_by": access.user_id,
+        "p_order_ids": order_ids,
+        "p_courier_name": courier_name,
+        "p_payload_hash": payload_hash,
+        "p_photos": photo_records,
+    }
+    try:
+        result = await _execute_db_query(
+            supabase_admin.rpc("complete_order_delivery_batch", rpc_params)
+        )
+        data = result.data
+        if isinstance(data, list) and len(data) == 1:
+            data = data[0]
+        if (
+            not isinstance(data, dict)
+            or not isinstance(data.get("batch_id"), str)
+            or data.get("status") != "delivered"
+            or data.get("notification_status")
+            not in {"pending", "processing", "sent", "failed", "unknown"}
+        ):
+            raise RuntimeError("Invalid delivery batch completion response")
+    except Exception as error:
+        try:
+            existing_result = await _execute_db_query(
+                supabase_admin.table("order_delivery_batches")
+                .select("id, owner_id, request_payload_hash")
+                .eq("request_id", str(request_id))
+                .limit(1)
+            )
+        except Exception as lookup_error:
+            order_delivery_logger.error(
+                "Delivery batch outcome lookup failed: %s",
+                type(lookup_error).__name__,
+            )
+            raise HTTPException(
+                status_code=503,
+                detail="تعذر تأكيد نتيجة التوصيل. أعد المحاولة باستخدام العملية نفسها.",
+            ) from error
+
+        existing_rows = existing_result.data or []
+        existing = existing_rows[0] if existing_rows else None
+        if existing and existing.get("owner_id") == user_id:
+            if existing.get("request_payload_hash") != payload_hash:
+                await _remove_delivery_proof_objects(uploaded_paths)
+                raise HTTPException(
+                    status_code=409,
+                    detail="معرّف العملية مستخدم لبيانات توصيل مختلفة.",
+                ) from error
+            batch_id = str(existing["id"])
+            try:
+                used_result = await _execute_db_query(
+                    supabase_admin.table("order_delivery_batch_photos")
+                    .select("object_path")
+                    .eq("batch_id", batch_id)
+                )
+                used_paths = {
+                    row.get("object_path")
+                    for row in (used_result.data or [])
+                    if isinstance(row, dict)
+                }
+                await _remove_delivery_proof_objects(
+                    [path for path in uploaded_paths if path not in used_paths]
+                )
+                notification_result = await _execute_db_query(
+                    supabase_admin.table("order_delivery_whatsapp_notifications")
+                    .select("status")
+                    .eq("batch_id", batch_id)
+                    .limit(1)
+                )
+                notification_rows = notification_result.data or []
+                notification_status = (
+                    notification_rows[0].get("status")
+                    if notification_rows
+                    else "pending"
+                )
+            except Exception as lookup_error:
+                order_delivery_logger.error(
+                    "Delivery notification status lookup failed: %s",
+                    type(lookup_error).__name__,
+                )
+                notification_status = "unknown"
+            return {
+                "status": "success",
+                "batch_id": batch_id,
+                "notification_status": notification_status,
+                "message": "تم تأكيد التوصيل وتسجيل إشعار WhatsApp.",
+            }
+
+        await _remove_delivery_proof_objects(uploaded_paths)
+        response_error = _delivery_batch_error_response(error)
+        if response_error.status_code == 500:
+            order_delivery_logger.error(
+                "Delivery batch completion failed: %s", type(error).__name__
+            )
+        raise response_error from error
+
+    if data.get("idempotent") is True:
+        await _remove_delivery_proof_objects(uploaded_paths)
+    return {
+        "status": "success",
+        "batch_id": data["batch_id"],
+        "notification_status": data["notification_status"],
+        "message": "تم تأكيد التوصيل وتسجيل إشعار WhatsApp.",
+    }
+
+
 @app.get("/api/orders")
 def get_orders(
     status: Optional[str] = None, 
@@ -5350,6 +5772,43 @@ def get_orders(
         rows = query_res.data or []
         has_more = len(rows) > limit
         orders = rows[:limit]
+        delivery_batch_ids = list(
+            {
+                str(order["delivery_batch_id"])
+                for order in orders
+                if order.get("status") == "delivered"
+                and order.get("delivery_batch_id") is not None
+            }
+        )
+        if delivery_batch_ids:
+            try:
+                notification_res = (
+                    supabase_admin.table("order_delivery_whatsapp_notifications")
+                    .select("batch_id, status")
+                    .eq("owner_id", user_id)
+                    .in_("batch_id", delivery_batch_ids)
+                    .limit(1000)
+                    .execute()
+                )
+                notification_status_by_batch = {
+                    str(row["batch_id"]): row["status"]
+                    for row in (notification_res.data or [])
+                    if isinstance(row, dict)
+                }
+            except Exception as error:
+                order_delivery_logger.error(
+                    "Delivery notification status query failed: %s",
+                    type(error).__name__,
+                )
+                notification_status_by_batch = {}
+            for order in orders:
+                if order.get("status") == "delivered":
+                    order["delivery_notification_status"] = (
+                        notification_status_by_batch.get(
+                            str(order.get("delivery_batch_id")),
+                            "unknown",
+                        )
+                    )
         if not can_view_customer_phone:
             for order in orders:
                 _redact_customer_phone(order)
@@ -5438,6 +5897,11 @@ def update_order_status(
     data: OrderStatusUpdate,
     user_id: str = Depends(require_store_permission("orders.change_status"))
 ):
+    if data.new_status == "delivered":
+        raise HTTPException(
+            status_code=422,
+            detail="يجب تأكيد حالة تم التوصيل من خلال دفعة التوصيل.",
+        )
     if data.new_status == "new":
         raise HTTPException(status_code=422, detail="حالة الطلب جديد لم تعد متاحة")
     if data.new_status == "out_for_delivery":
