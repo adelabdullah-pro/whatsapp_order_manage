@@ -181,6 +181,9 @@ def _continue_pending_product(action: dict, session: dict) -> dict:
 async def plan_message(
     job: dict, client: httpx.AsyncClient, image_slots: asyncio.Semaphore
 ) -> dict:
+    if not await main.whatsapp_auto_reply_enabled():
+        return reply(main.WHATSAPP_AUTO_REPLY_PAUSED_MESSAGE)
+
     message = job["message"]
     sender = job["sender_phone"]
     session_response = await main._execute_db_query(
@@ -642,7 +645,7 @@ async def run_worker() -> None:
         ),
         ("whatsapp_sessions", "sender_phone"),
         ("orders", "customer_weight_kg"),
-        ("store_settings", "phone"),
+        ("store_settings", "phone, whatsapp_auto_reply_enabled"),
     ):
         await main._execute_db_query(main.supabase_admin.table(table).select(field).limit(1))
     image_slots = asyncio.Semaphore(IMAGE_CONCURRENCY)
