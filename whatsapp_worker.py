@@ -89,6 +89,18 @@ def reply(text: str, session_mode: str = "keep", session: dict | None = None) ->
     return action
 
 
+async def forward_unrecognized_product_image(
+    media_id: str | None, session: dict
+) -> dict:
+    try:
+        return await main.whatsapp_image_forward_action(
+            media_id, session.get("customer_name")
+        )
+    except main.WhatsAppForwardingConfigurationError as error:
+        log.error("WhatsApp forwarding configuration error: %s", error)
+        return reply("تعذر تحويل الصورة للتاجر حالياً، يرجى التواصل معه مباشرة.")
+
+
 def _pending_product_orders(session: dict) -> list:
     pending = session.get("pending_product_orders", [])
     if not isinstance(pending, list) or any(
@@ -186,15 +198,17 @@ async def plan_message(
         except UnusableImageError:
             return reply("تعذر قراءة الصورة. يرجى إرسال صورة واضحة وصالحة.")
         if not barcode:
-            try:
-                return await main.whatsapp_image_forward_action(image.get("id"))
-            except main.WhatsAppForwardingConfigurationError as error:
-                log.error("WhatsApp forwarding configuration error: %s", error)
-                return reply("تعذر تحويل الصورة للتاجر حالياً، يرجى التواصل معه مباشرة.")
+            return await forward_unrecognized_product_image(
+                image.get("id"), session
+            )
         action = await main.start_whatsapp_product_order(
             sender, barcode, image.get("caption", ""),
             None if session.get("product_id") else session.get("conversation_history"),
         )
+        if action.get("reason") == "product_not_found":
+            return await forward_unrecognized_product_image(
+                image.get("id"), session
+            )
         if not session.get("product_id"):
             return action
         if action.get("kind") == "interactive":
@@ -286,7 +300,7 @@ async def deliver_outbox(job: dict, client: httpx.AsyncClient) -> None:
         if job.get("forward_media_id"):
             await main.send_whatsapp_image(
                 client, job["forward_phone"], job["forward_media_id"],
-                job["sender_phone"],
+                job["sender_phone"], job.get("forward_customer_name"),
             )
         return
     if job["kind"] == "interactive":
@@ -487,9 +501,13 @@ async def process_claim(
             if lost.is_set():
                 raise RuntimeError("Processing lease lost")
             finish_rpc = (
-                "finish_whatsapp_action"
-                if action.get("kind") in {"interactive", "order"}
-                else "finish_whatsapp_message"
+                "finish_whatsapp_image_forward_message"
+                if action.get("forward_media_id")
+                else (
+                    "finish_whatsapp_action"
+                    if action.get("kind") in {"interactive", "order"}
+                    else "finish_whatsapp_message"
+                )
             )
             completed = await rpc(finish_rpc, {**params, "p_action": action})
         elif kind == "outbox":
@@ -614,8 +632,8 @@ async def run_worker() -> None:
         ("whatsapp_inbox", "sequence_id"),
         (
             "whatsapp_outbox",
-            "sequence_id, forward_media_id, forward_phone, customer_notified, "
-            "interactive_payload",
+            "sequence_id, forward_media_id, forward_phone, forward_customer_name, "
+            "customer_notified, interactive_payload",
         ),
         ("whatsapp_order_confirmation_notifications", "id, order_id, status, expires_at"),
         (
