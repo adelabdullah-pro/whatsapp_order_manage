@@ -154,6 +154,12 @@ WHATSAPP_VERIFY_TOKEN = os.getenv("WHATSAPP_VERIFY_TOKEN")
 META_APP_SECRET = os.getenv("META_APP_SECRET")
 WHATSAPP_TOKEN = os.getenv("WHATSAPP_TOKEN")
 PHONE_NUMBER_ID = os.getenv("PHONE_NUMBER_ID")
+WHATSAPP_PRODUCT_FLOW_ID = os.getenv("WHATSAPP_PRODUCT_FLOW_ID", "").strip() or None
+WHATSAPP_PRODUCT_FLOW_MODE = os.getenv(
+    "WHATSAPP_PRODUCT_FLOW_MODE", "published"
+).strip().lower()
+if WHATSAPP_PRODUCT_FLOW_MODE not in {"draft", "published"}:
+    raise RuntimeError("WHATSAPP_PRODUCT_FLOW_MODE must be draft or published")
 MAX_SCAN_IMAGE_BYTES = 10 * 1024 * 1024
 MAX_DELIVERY_PHOTO_COUNT = 5
 MAX_DELIVERY_PHOTO_BYTES = 8 * 1024 * 1024
@@ -3592,6 +3598,86 @@ def build_whatsapp_variant_menu(session: dict) -> tuple[dict, list[str], dict[st
     return interactive, offered_variant_ids, variant_labels
 
 
+def build_whatsapp_product_flow_action(
+    session: dict,
+    offered_variant_ids: list[str],
+    variant_labels: dict[str, str],
+) -> dict | None:
+    if not WHATSAPP_PRODUCT_FLOW_ID:
+        return None
+
+    variants = session.get("product_variants")
+    if not isinstance(variants, list):
+        raise RuntimeError("WhatsApp product Flow is missing product variants")
+    size_options = []
+    for variant in variants:
+        if not isinstance(variant, dict):
+            raise RuntimeError("WhatsApp product Flow contains an invalid variant")
+        variant_id = variant.get("id")
+        size_label = variant.get("size_label")
+        if (
+            variant_id not in offered_variant_ids
+            or not isinstance(size_label, str)
+            or not size_label.strip()
+        ):
+            continue
+        size_options.append({
+            "id": variant_id,
+            "title": size_label.strip()[:30],
+        })
+    if len(size_options) != len(offered_variant_ids):
+        raise RuntimeError("WhatsApp product Flow options do not match offered variants")
+
+    flow_token = secrets.token_urlsafe(24)
+    next_session = dict(session)
+    next_session["step"] = "awaiting_variant_flow"
+    next_session["whatsapp_flow_token"] = flow_token
+    next_session["offered_variant_ids"] = offered_variant_ids
+    next_session["all_offered_variant_ids"] = offered_variant_ids
+    next_session["variant_labels"] = variant_labels
+
+    product_name = str(session.get("product_name") or "المنتج")[:80]
+    flow_data = json.dumps(
+        {
+            "product_name": product_name,
+            "size_options": size_options,
+        },
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    interactive = {
+        "type": "flow",
+        "header": {
+            "type": "text",
+            "text": product_name[:60],
+        },
+        "body": {
+            "text": "اختر المقاس وأدخل الكمية المطلوبة لإكمال الحجز.",
+        },
+        "action": {
+            "name": "flow",
+            "parameters": {
+                "flow_message_version": "3",
+                "flow_id": WHATSAPP_PRODUCT_FLOW_ID,
+                "flow_cta": "اختيار المقاس",
+                "flow_token": flow_token,
+                "mode": WHATSAPP_PRODUCT_FLOW_MODE,
+                "flow_action": "navigate",
+                "flow_action_payload": {
+                    "screen": "PRODUCT_ORDER",
+                    "data": flow_data,
+                },
+            },
+        },
+    }
+    return {
+        "kind": "interactive",
+        "session_mode": "set",
+        "session": next_session,
+        "interactive": interactive,
+    }
+
+
 def _whatsapp_variant_action_prompt(session: dict) -> dict:
     selected_items = session.get("selected_items")
     if not isinstance(selected_items, list) or not selected_items:
@@ -3668,7 +3754,179 @@ def _finish_whatsapp_variant_order(session: dict) -> dict:
     }
 
 
+def _process_whatsapp_product_flow_reply(
+    session: dict,
+    interactive: dict,
+) -> dict:
+    flow_reply = interactive.get("nfm_reply")
+    if (
+        session.get("step") != "awaiting_variant_flow"
+        or not isinstance(flow_reply, dict)
+        or flow_reply.get("name") != "flow"
+    ):
+        return {
+            "kind": "reply",
+            "session_mode": "keep",
+            "text": "انتهت صلاحية اختيار المقاس. أرسل صورة المنتج للبدء من جديد.",
+        }
+
+    raw_response = flow_reply.get("response_json")
+    if not isinstance(raw_response, str) or len(raw_response) > 16_384:
+        return {
+            "kind": "reply",
+            "session_mode": "keep",
+            "text": "تعذر قراءة اختيارك من النموذج. أرسل صورة المنتج للبدء مجدداً.",
+        }
+    try:
+        response_data = json.loads(raw_response)
+    except json.JSONDecodeError:
+        return {
+            "kind": "reply",
+            "session_mode": "keep",
+            "text": "تعذر قراءة اختيارك من النموذج. أرسل صورة المنتج للبدء مجدداً.",
+        }
+    if not isinstance(response_data, dict):
+        return {
+            "kind": "reply",
+            "session_mode": "keep",
+            "text": "وصلت استجابة غير صالحة من النموذج. أرسل صورة المنتج للبدء مجدداً.",
+        }
+
+    expected_token = session.get("whatsapp_flow_token")
+    response_token = response_data.get("flow_token")
+    if (
+        not isinstance(expected_token, str)
+        or not isinstance(response_token, str)
+        or not hmac.compare_digest(expected_token, response_token)
+    ):
+        return {
+            "kind": "reply",
+            "session_mode": "keep",
+            "text": "تعذر مطابقة اختيارك مع المنتج الحالي. أرسل صورة المنتج مجدداً.",
+        }
+
+    selected_size = response_data.get("size")
+    if isinstance(selected_size, list):
+        if len(selected_size) != 1:
+            return {
+                "kind": "reply",
+                "session_mode": "clear",
+                "text": "اختر مقاساً واحداً فقط ثم أعد إرسال صورة المنتج.",
+            }
+        selected_size = selected_size[0]
+    offered_ids = session.get("all_offered_variant_ids")
+    if (
+        not isinstance(selected_size, str)
+        or not isinstance(offered_ids, list)
+        or selected_size not in offered_ids
+    ):
+        return {
+            "kind": "reply",
+            "session_mode": "clear",
+            "text": "المقاس المحدد غير متاح في هذه القائمة. أرسل صورة المنتج للتحقق مجدداً.",
+        }
+
+    quantity_value = response_data.get("quantity")
+    if isinstance(quantity_value, bool) or not isinstance(
+        quantity_value, (str, int)
+    ):
+        quantity = None
+    else:
+        quantity = _parse_whatsapp_requested_quantity(str(quantity_value))
+    if quantity is None:
+        return {
+            "kind": "reply",
+            "session_mode": "clear",
+            "text": "الكمية غير صالحة. أرسل صورة المنتج وجرّب الحجز مجدداً.",
+        }
+
+    variants = session.get("product_variants")
+    if not isinstance(variants, list):
+        raise RuntimeError("WhatsApp Flow session is missing product variants")
+    variant = next(
+        (
+            item for item in variants
+            if isinstance(item, dict) and item.get("id") == selected_size
+        ),
+        None,
+    )
+    labels = session.get("variant_labels")
+    if (
+        variant is None
+        or not isinstance(labels, dict)
+        or not isinstance(labels.get(selected_size), str)
+    ):
+        return {
+            "kind": "reply",
+            "session_mode": "clear",
+            "text": "تعذر التحقق من المقاس. أرسل صورة المنتج للتحقق من الخيارات المتاحة.",
+        }
+    stock = variant.get("stock_qty")
+    if type(stock) is not int or stock < 1:
+        return {
+            "kind": "reply",
+            "session_mode": "clear",
+            "text": "نفد هذا المقاس. أرسل صورة المنتج للتحقق من المقاسات المتاحة.",
+        }
+    if quantity > stock:
+        available_text = (
+            f" المتوفر حالياً {stock}."
+            if session.get("show_stock_in_whatsapp") is True
+            else ""
+        )
+        return {
+            "kind": "reply",
+            "session_mode": "clear",
+            "text": (
+                f"الكمية المطلوبة أكبر من المتوفر لهذا المقاس.{available_text} "
+                "أرسل صورة المنتج وجرّب كمية أقل."
+            ),
+        }
+
+    snapshot = {
+        key: variant.get(key)
+        for key in (
+            "id", "size_label", "weight_kg_min", "weight_kg_max",
+            "age_min_months", "age_max_months",
+        )
+    }
+    next_session = dict(session)
+    next_session.pop("whatsapp_flow_token", None)
+    next_session["variant_id"] = selected_size
+    next_session["size_label"] = variant.get("size_label")
+    next_session["selected_variant_snapshot"] = snapshot
+    next_session["selected_variant_stock_qty"] = stock
+    next_session["whatsapp_variant_selection"] = True
+    next_session["selected_items"] = [{
+        "variant_id": selected_size,
+        "quantity": quantity,
+        "snapshot": snapshot,
+        "label": labels[selected_size],
+    }]
+    next_session["items"] = [{
+        "variant_id": selected_size,
+        "quantity": quantity,
+    }]
+    next_session["quantity"] = quantity
+    if not next_session.get("customer_name"):
+        next_session["step"] = "awaiting_variant_order_name"
+        return {
+            "kind": "reply",
+            "session_mode": "set",
+            "session": next_session,
+            "text": "أرسل اسمك لإكمال الحجز، أو أرسل «إلغاء».",
+        }
+    next_session.pop("step", None)
+    return {
+        "kind": "order",
+        "session_mode": "clear",
+        "session": next_session,
+    }
+
+
 def process_whatsapp_interactive_reply(session: dict, interactive: Any) -> dict:
+    if isinstance(interactive, dict) and interactive.get("type") == "nfm_reply":
+        return _process_whatsapp_product_flow_reply(session, interactive)
     if session.get("step") == "awaiting_variant_action":
         selection = (
             interactive.get("button_reply")
@@ -3838,6 +4096,11 @@ async def start_whatsapp_product_order(
     session["offered_variant_ids"] = offered_ids
     session["all_offered_variant_ids"] = offered_ids
     session["variant_labels"] = variant_labels
+    flow_action = build_whatsapp_product_flow_action(
+        session, offered_ids, variant_labels
+    )
+    if flow_action is not None:
+        return flow_action
     return {
         "kind": "interactive", "session_mode": "set",
         "session": session, "interactive": interactive,
