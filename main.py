@@ -1,7 +1,6 @@
 import os
 import asyncio
 import json
-import base64
 import hashlib
 import hmac
 import io
@@ -8252,84 +8251,6 @@ async def update_product(
         if write_token:
             await _end_product_write(product_id, user_id, write_token)
 
-
-# ==================== تهيئة اتصال قاعدة البيانات المركزية المستقلة ====================
-CENTRAL_SUPABASE_URL = os.getenv("CENTRAL_SUPABASE_URL")
-CENTRAL_SUPABASE_SERVICE_KEY = os.getenv("CENTRAL_SUPABASE_SERVICE_KEY")
-MERCHANT_ID = os.getenv("MERCHANT_ID")
-My_WHATSAPP_NUMBER = os.getenv("My_WHATSAPP_NUMBER", "+967770000000") # رقم افتراضي احتياطي
-central_supabase: Optional[Client] = None
-if CENTRAL_SUPABASE_URL and CENTRAL_SUPABASE_SERVICE_KEY:
-    central_supabase = create_client(CENTRAL_SUPABASE_URL, CENTRAL_SUPABASE_SERVICE_KEY)
-
-# دالة لجلب أو تسجيل حصة التاجر في قاعدة البيانات المركزية المنفصلة
-def _get_or_create_central_quota(merchant_id: str):
-    if not central_supabase:
-        raise HTTPException(
-            status_code=500, 
-            detail="اتصال قاعدة البيانات المركزية غير مهيأ في متغيرات البيئة."
-        )
-    try:
-        res = (
-            central_supabase.table("merchant_quotas")
-            .select("images_used, allowed_limit, is_subscribed")
-            .eq("merchant_id", merchant_id)
-            .execute()
-        )
-        
-        if not res.data or len(res.data) == 0:
-            new_quota = {
-                "merchant_id": merchant_id,
-                "images_used": 0,
-                "allowed_limit": 50,
-                "is_subscribed": 0,
-                "updated_at": datetime.now(timezone.utc).isoformat()
-            }
-            central_supabase.table("merchant_quotas").insert(new_quota).execute()
-            return 0, 50, 0
-        
-        quota = res.data[0]
-        return (
-            quota.get("images_used", 0), 
-            quota.get("allowed_limit", 50), 
-            quota.get("is_subscribed", 0)
-        )
-    except Exception as e:
-        print("❌ Error in Central DB quota check:", repr(e))
-        raise HTTPException(status_code=500, detail="تعذر التحقق من رصيد التاجر في القاعدة المركزية")
-
-
-# ==================== مسار تحليل الكرتون بـ Vision AI والتحقق من الحصة ====================
-def _validate_and_encode_scan_image(image_bytes: bytes):
-    with Image.open(io.BytesIO(image_bytes)) as uploaded_image:
-        image_format = uploaded_image.format
-        uploaded_image.verify()
-
-    image_mime_type = Image.MIME.get(image_format)
-    if not image_mime_type or not image_mime_type.startswith("image/"):
-        return image_mime_type, None
-    return image_mime_type, base64.b64encode(image_bytes).decode("ascii")
-
-
-@app.post(
-    "/api/scan-carton",
-    dependencies=[Depends(require_store_permission("products.view"))],
-)
-async def scan_carton_with_ai(
-    file: UploadFile = File(...),
-):
-    if not MERCHANT_ID:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="معرّف التاجر غير مهيأ في متغيرات البيئة.",
-        )
-
-    merchant_id = MERCHANT_ID
-
-    raise HTTPException(
-        status_code=status.HTTP_410_GONE,
-        detail="ميزة مسح صور الكراتين غير متاحة بعد إلغاء خدمة التحليل الخارجي.",
-    )
 
 # ==================== تشغيل الخادم ====================
 
