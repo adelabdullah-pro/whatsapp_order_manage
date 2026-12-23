@@ -130,7 +130,8 @@ def _pending_product_orders(session: dict) -> list:
         or "interactive" in item
         and (
             not isinstance(item["interactive"], dict)
-            or item["interactive"].get("type") not in {"list", "button"}
+            or item["interactive"].get("type")
+            not in {"list", "button", "flow"}
         )
         for item in pending
     ):
