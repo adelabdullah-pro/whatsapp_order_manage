@@ -74,7 +74,7 @@ async def decode_image(client: httpx.AsyncClient, media_id: str) -> str | None:
         raise UnusableImageError("Missing media ID")
     headers = {"Authorization": f"Bearer {main.WHATSAPP_TOKEN}"}
     response = await client.get(
-        f"https://graph.facebook.com/v19.0/{media_id}", headers=headers
+        f"https://graph.facebook.com/v27.0/{media_id}", headers=headers
     )
     if response.status_code == 404:
         raise UnusableImageError("Media is unavailable")
@@ -339,7 +339,7 @@ async def send_image_notice_text(
     job: dict, client: httpx.AsyncClient, phone: str, text: str, phase: str,
 ) -> None:
     response = await client.post(
-        f"https://graph.facebook.com/v19.0/{main.PHONE_NUMBER_ID}/messages",
+        f"https://graph.facebook.com/v27.0/{main.PHONE_NUMBER_ID}/messages",
         headers={"Authorization": f"Bearer {main.WHATSAPP_TOKEN}"},
         json={
             "messaging_product": "whatsapp", "to": phone,
@@ -390,7 +390,7 @@ async def deliver_outbox(job: dict, client: httpx.AsyncClient) -> None:
             return
         if not job.get("customer_notified"):
             response = await client.post(
-                f"https://graph.facebook.com/v19.0/{main.PHONE_NUMBER_ID}/messages",
+                f"https://graph.facebook.com/v27.0/{main.PHONE_NUMBER_ID}/messages",
                 headers={"Authorization": f"Bearer {main.WHATSAPP_TOKEN}"},
                 json={
                     "messaging_product": "whatsapp", "to": job["sender_phone"],
@@ -400,7 +400,7 @@ async def deliver_outbox(job: dict, client: httpx.AsyncClient) -> None:
             response.raise_for_status()
             if job.get("interactive_payload"):
                 interactive_response = await client.post(
-                    f"https://graph.facebook.com/v19.0/{main.PHONE_NUMBER_ID}/messages",
+                    f"https://graph.facebook.com/v27.0/{main.PHONE_NUMBER_ID}/messages",
                     headers={"Authorization": f"Bearer {main.WHATSAPP_TOKEN}"},
                     json={
                         "messaging_product": "whatsapp",
@@ -432,7 +432,7 @@ async def deliver_outbox(job: dict, client: httpx.AsyncClient) -> None:
         return
     if job["kind"] == "interactive":
         response = await client.post(
-            f"https://graph.facebook.com/v19.0/{main.PHONE_NUMBER_ID}/messages",
+            f"https://graph.facebook.com/v27.0/{main.PHONE_NUMBER_ID}/messages",
             headers={"Authorization": f"Bearer {main.WHATSAPP_TOKEN}"},
             json={
                 "messaging_product": "whatsapp",
@@ -486,7 +486,7 @@ async def deliver_order_confirmation(job: dict, client: httpx.AsyncClient) -> No
         raise PermanentOrderConfirmationError("product_image_url_invalid")
 
     response = await client.post(
-        f"https://graph.facebook.com/v19.0/{main.PHONE_NUMBER_ID}/messages",
+        f"https://graph.facebook.com/v27.0/{main.PHONE_NUMBER_ID}/messages",
         headers={"Authorization": f"Bearer {main.WHATSAPP_TOKEN}"},
         json={
             "messaging_product": "whatsapp",
@@ -520,7 +520,7 @@ async def deliver_order_delivery_notification(
         raise PermanentDeliveryNotificationError("message_body_invalid")
 
     response = await client.post(
-        f"https://graph.facebook.com/v19.0/{main.PHONE_NUMBER_ID}/messages",
+        f"https://graph.facebook.com/v27.0/{main.PHONE_NUMBER_ID}/messages",
         headers={"Authorization": f"Bearer {main.WHATSAPP_TOKEN}"},
         json={
             "messaging_product": "whatsapp",
