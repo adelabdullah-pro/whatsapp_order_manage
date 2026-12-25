@@ -7,8 +7,10 @@ import io
 import logging
 import re
 import secrets
+import traceback
 import unicodedata
 import math
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from urllib.parse import urlparse
@@ -47,14 +49,31 @@ from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.pdfgen import canvas
 from push_notifications import hash_push_token, send_new_order_notification
 from google_contacts import canonical_phone, fetch_google_contacts
+from error_alerts import (
+    AlertLogHandler, ErrorAlert, configure_caught_reporter, create_alert_service,
+    report_caught_error, report_safely,
+)
+from error_alert_api import router as error_alert_router
 
 
 load_dotenv()
 
+
+@asynccontextmanager
+async def error_alert_lifespan(app: FastAPI):
+    await start_error_alerts()
+    try:
+        yield
+    finally:
+        await stop_error_alerts()
+
+
 app = FastAPI(
     title="Auth API with Supabase",
     telemetry={"tracing": False, "metrics": False, "logs": False},
+    lifespan=error_alert_lifespan,
 )
+app.include_router(error_alert_router)
 whatsapp_text_log = logging.getLogger("uvicorn.error.whatsapp_text")
 store_member_logger = logging.getLogger("uvicorn.error.store_members")
 push_notification_logger = logging.getLogger("uvicorn.error.push_notifications")
@@ -125,6 +144,28 @@ supabase_admin: Client = create_client(
 
 async def _execute_db_query(query: Any) -> Any:
     return await run_in_threadpool(query.execute)
+
+
+async def start_error_alerts():
+    app.state.error_alert_service = create_alert_service(supabase_admin)
+    app.state.error_alert_auth = get_current_user_id
+    app.state.error_alert_log_handler = None
+    if app.state.error_alert_service is not None:
+        app.state.error_alert_service.start()
+        configure_caught_reporter(app.state.error_alert_service, "web")
+        handler = AlertLogHandler(app.state.error_alert_service, "web")
+        logging.getLogger("uvicorn.error").addHandler(handler)
+        app.state.error_alert_log_handler = handler
+
+
+async def stop_error_alerts():
+    configure_caught_reporter(None, "web")
+    handler = getattr(app.state, "error_alert_log_handler", None)
+    if handler is not None:
+        logging.getLogger("uvicorn.error").removeHandler(handler)
+    service = getattr(app.state, "error_alert_service", None)
+    if service is not None:
+        await service.stop()
 
 
 async def _begin_product_write(product_id: str, user_id: str, token: str, new: bool):
@@ -251,6 +292,7 @@ async def login(credentials: LoginSchema, http_response: Response):
             "password": credentials.password
         })
     except Exception:
+        report_caught_error("main")
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="فشل تسجيل الدخول، تحقق من البريد الإلكتروني وكلمة المرور"
@@ -279,6 +321,7 @@ async def login(credentials: LoginSchema, http_response: Response):
             str(response.user.id),
         )
     except Exception as error:
+        report_caught_error("main")
         store_member_logger.exception("Failed to load membership after login")
         raise HTTPException(status_code=503, detail="تعذر التحقق من عضوية المتجر") from error
     if not membership or membership.get("is_active") is not True:
@@ -314,6 +357,7 @@ async def refresh_session(credentials: RefreshSessionSchema, response: Response)
                 json={"refresh_token": credentials.refresh_token},
             )
     except httpx.RequestError as error:
+        report_caught_error("main")
         raise HTTPException(
             status_code=503, detail="تعذر تجديد الجلسة، حاول مجدداً"
         ) from error
@@ -325,6 +369,7 @@ async def refresh_session(credentials: RefreshSessionSchema, response: Response)
     try:
         data = auth_response.json()
     except ValueError as error:
+        report_caught_error("main")
         raise HTTPException(status_code=502, detail="استجابة المصادقة غير صالحة") from error
     if (
         not isinstance(data, dict)
@@ -399,6 +444,7 @@ async def get_current_user_id(
         raise
 
     except Exception as e:
+        report_caught_error("main")
         print("🔥 AUTH VERIFICATION ERROR:", repr(e))
         raise HTTPException(
             status_code=401,
@@ -424,6 +470,7 @@ async def get_store_access(
     try:
         membership = await run_in_threadpool(_get_store_membership, user_id)
     except Exception as error:
+        report_caught_error("main")
         store_member_logger.exception("Failed to load store membership")
         raise HTTPException(
             status_code=503,
@@ -514,6 +561,7 @@ async def sync_google_contacts(
     try:
         payload = json.loads(body)
     except (ValueError, UnicodeDecodeError) as error:
+        report_caught_error("main")
         raise HTTPException(status_code=400, detail="طلب المزامنة غير صالح.") from error
     token = payload.get("access_token") if isinstance(payload, dict) else None
     if not isinstance(token, str) or not 1 <= len(token) <= 8192 or token.strip() != token:
@@ -536,12 +584,15 @@ async def sync_google_contacts(
     except HTTPException:
         raise
     except httpx.HTTPStatusError as error:
+        report_caught_error("main")
         if error.response.status_code in (401, 403):
             raise HTTPException(status_code=401, detail="تعذر تفويض Google؛ أعد ربط الحساب.") from error
         raise HTTPException(status_code=502, detail="تعذر جلب جهات الاتصال من Google.") from error
     except (httpx.HTTPError, asyncio.TimeoutError) as error:
+        report_caught_error("main")
         raise HTTPException(status_code=503, detail="تعذر الاتصال بـ Google؛ أعد المحاولة.") from error
     except Exception as error:
+        report_caught_error("main")
         logging.getLogger("uvicorn.error.google_contacts").error(
             "Google contacts sync failed: %s", type(error).__name__
         )
@@ -571,9 +622,38 @@ async def audit_store_mutations(request: Request, call_next):
                 })
             )
         except Exception:
+            report_caught_error("main")
             store_member_logger.exception("Failed to record store member activity")
             response.headers["X-Store-Audit-Status"] = "unavailable"
     return response
+
+
+@app.middleware("http")
+async def report_http_errors(request: Request, call_next):
+    service = getattr(app.state, "error_alert_service", None)
+    if service is None or request.url.path == "/api/error-alerts":
+        return await call_next(request)
+    try:
+        response = await call_next(request)
+    except Exception as error:
+        report_caught_error("main")
+        frames = traceback.extract_tb(error.__traceback__)
+        source_line = next(
+            (frame.lineno for frame in reversed(frames) if frame.filename == __file__),
+            None,
+        )
+        report_safely(service, ErrorAlert.create(
+            "web", "exception", "web.exception", source_line=source_line
+        ))
+        raise
+    if response.status_code >= 400:
+        route_name = getattr(request.scope.get("route"), "name", "")
+        location = f"web.route.{route_name}" if isinstance(route_name, str) and re.fullmatch(
+            r"[a-z][a-z0-9_]{0,60}", route_name
+        ) else "web.http"
+        report_safely(service, ErrorAlert.create("web", "http", location, response.status_code))
+    return response
+
 
 @app.get("/api/auth/me")
 async def auth_me(
@@ -601,6 +681,7 @@ async def _account_user(client: httpx.AsyncClient, headers: dict, user_id: str) 
     try:
         data = result.json()
     except ValueError as error:
+        report_caught_error("main")
         raise HTTPException(status_code=502, detail="استجابة بيانات الحساب غير صالحة") from error
     if not isinstance(data, dict) or data.get("id") != user_id:
         raise HTTPException(status_code=502, detail="استجابة بيانات الحساب غير صالحة")
@@ -619,6 +700,7 @@ async def account_profile(
         async with httpx.AsyncClient(timeout=15) as client:
             user = await _account_user(client, headers, user_id)
     except httpx.RequestError as error:
+        report_caught_error("main")
         raise HTTPException(status_code=503, detail="تعذر الاتصال لجلب بيانات الحساب") from error
     for field in ("email", "phone", "created_at"):
         if user.get(field) is not None and not isinstance(user[field], str):
@@ -642,6 +724,7 @@ async def change_account_password(
     try:
         credentials = PasswordChangeSchema.model_validate(await request.json())
     except ValueError as error:
+        report_caught_error("main")
         raise HTTPException(status_code=400, detail="بيانات تغيير كلمة المرور غير صالحة") from error
     if not credentials.current_password or len(credentials.new_password) < 6:
         raise HTTPException(status_code=400, detail="أدخل كلمة المرور الحالية والجديدة من 6 أحرف على الأقل")
@@ -670,6 +753,7 @@ async def change_account_password(
             try:
                 verified = verification.json()
             except ValueError as error:
+                report_caught_error("main")
                 raise HTTPException(status_code=502, detail="استجابة التحقق غير صالحة") from error
             token = verified.get("access_token") if isinstance(verified, dict) else None
             if not isinstance(token, str) or not token:
@@ -694,6 +778,7 @@ async def change_account_password(
                 },
             )
     except httpx.RequestError as error:
+        report_caught_error("main")
         raise HTTPException(
             status_code=503,
             detail="تعذر الاتصال؛ إذا انقطع أثناء الحفظ فقد تكون كلمة المرور تغيرت. تحقق قبل المحاولة مجدداً",
@@ -702,6 +787,7 @@ async def change_account_password(
         try:
             error_data = result.json()
         except ValueError:
+            report_caught_error("main")
             error_data = {}
         code = error_data.get("code") if isinstance(error_data, dict) else None
         messages = {
@@ -735,6 +821,7 @@ async def change_account_password(
             if not cleared.data:
                 raise RuntimeError("Initial password requirement was not cleared")
         except Exception as error:
+            report_caught_error("main")
             store_member_logger.exception("Failed to clear initial password requirement")
             raise HTTPException(
                 status_code=503,
@@ -779,6 +866,7 @@ def create_merchant_identity(
             "merchant_name": name,
         }).execute()
     except Exception as error:
+        report_caught_error("main")
         if str(getattr(error, "code", "")) != "23505":
             raise
         existing = _merchant_identity(user_id)
@@ -808,6 +896,7 @@ async def _find_product_from_qr(
     try:
         product_id = str(UUID(value[len(_PRODUCT_QR_PREFIX):]))
     except ValueError:
+        report_caught_error("main")
         return None
 
     query = (
@@ -833,6 +922,7 @@ def _qr_image(qr_data: str) -> Image.Image:
     try:
         qr.make(fit=True)
     except qrcode.exceptions.DataOverflowError as error:
+        report_caught_error("main")
         raise HTTPException(
             status_code=400, detail="محتوى الباركود يتجاوز الحد المسموح"
         ) from error
@@ -974,6 +1064,7 @@ async def _check_uploaded_qr_images(form: Any, qr_data: str) -> None:
                     qr_data,
                 )
             except BarcodeValidationError:
+                report_caught_error("main")
                 raise
             except HTTPException as error:
                 raise BarcodeValidationError(
@@ -981,6 +1072,7 @@ async def _check_uploaded_qr_images(form: Any, qr_data: str) -> None:
                     detail=error.detail,
                 ) from error
             except (OSError, ValueError) as error:
+                report_caught_error("main")
                 raise BarcodeValidationError(
                     status_code=400,
                     detail="ملف الصورة غير صالح أو لا يمكن قراءة الباركود منه",
@@ -1018,6 +1110,7 @@ def get_products(
             try:
                 normalized_subcategory_id = str(UUID(subcategory_id))
             except (TypeError, ValueError) as error:
+                report_caught_error("main")
                 raise HTTPException(
                     status_code=422,
                     detail="معرّف القسم الفرعي غير صالح",
@@ -1047,6 +1140,7 @@ def get_products(
                 cursor_time = cursor_time.astimezone(timezone.utc).isoformat()
                 normalized_cursor_id = str(UUID(cursor_id))
             except (TypeError, ValueError) as error:
+                report_caught_error("main")
                 raise HTTPException(
                     status_code=422,
                     detail="مؤشر صفحة المنتجات غير صالح",
@@ -1122,6 +1216,7 @@ def get_products(
     except HTTPException:
         raise
     except Exception as e:
+        report_caught_error("main")
         print("❌ Error fetching products:", repr(e))
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -1171,6 +1266,7 @@ def get_product_changes(
                 cursor_time = parsed_cursor.astimezone(timezone.utc).isoformat()
                 cursor_product_id = str(UUID(cursor_id))
             except (TypeError, ValueError) as error:
+                report_caught_error("main")
                 raise HTTPException(
                     status_code=422,
                     detail="مؤشر تغييرات المنتجات غير صالح",
@@ -1191,6 +1287,7 @@ def get_product_changes(
                     raise ValueError("Sync timestamp must include a timezone")
                 after_time = parsed_after.astimezone(timezone.utc).isoformat()
             except (TypeError, ValueError) as error:
+                report_caught_error("main")
                 raise HTTPException(
                     status_code=422,
                     detail="بداية مزامنة المنتجات غير صالحة",
@@ -1246,6 +1343,7 @@ def get_product_changes(
     except HTTPException:
         raise
     except Exception as error:
+        report_caught_error("main")
         print("❌ Error fetching product changes:", repr(error))
         raise HTTPException(
             status_code=500,
@@ -1406,6 +1504,7 @@ async def _resolve_product_subcategory(
     try:
         normalized_subcategory_id = str(UUID(str(subcategory_id).strip()))
     except (TypeError, ValueError) as error:
+        report_caught_error("main")
         raise HTTPException(
             status_code=422,
             detail="يجب اختيار قسم فرعي صالح",
@@ -1414,6 +1513,7 @@ async def _resolve_product_subcategory(
     try:
         requested_type_id = int(product_type_id)
     except (TypeError, ValueError) as error:
+        report_caught_error("main")
         raise HTTPException(
             status_code=422,
             detail="يجب اختيار قسم رئيسي صالح",
@@ -1439,6 +1539,7 @@ async def _resolve_product_subcategory(
     try:
         actual_type_id = int(subcategory["product_type_id"])
     except (KeyError, TypeError, ValueError) as error:
+        report_caught_error("main")
         raise HTTPException(status_code=503, detail="بيانات القسم الفرعي غير صالحة") from error
     if actual_type_id != requested_type_id:
         raise HTTPException(
@@ -1577,6 +1678,7 @@ def _parse_integer_weight(value: Any) -> int:
         weight_text = str(value).strip()
         decimal_weight = Decimal(weight_text)
     except (InvalidOperation, ValueError, TypeError) as error:
+        report_caught_error("main")
         raise HTTPException(
             status_code=400,
             detail="يجب أن يكون الوزن عدداً صحيحاً موجباً دون كسور عشرية",
@@ -1602,6 +1704,7 @@ def _parse_product_price(value: Any, label: str) -> int:
     try:
         decimal_price = Decimal(str(value).strip())
     except (InvalidOperation, ValueError, TypeError) as error:
+        report_caught_error("main")
         raise HTTPException(
             status_code=400, detail=f"{label} يجب أن يكون عدداً صحيحاً من 0 إلى 999999999 دون كسور عشرية",
         ) from error
@@ -1659,6 +1762,7 @@ def _parse_product_variants_json(value: str, product_type: str) -> list[dict]:
     try:
         variants = json.loads(value)
     except (TypeError, ValueError) as error:
+        report_caught_error("main")
         raise HTTPException(status_code=400, detail="بيانات مقاسات المنتج غير صالحة") from error
     if not isinstance(variants, list) or not all(
         isinstance(variant, dict) for variant in variants
@@ -1724,6 +1828,7 @@ def _product_variants(
                 raise ValueError("Invalid stock quantity")
             quantity = int(raw_quantity)
         except (TypeError, ValueError, OverflowError) as error:
+            report_caught_error("main")
             raise HTTPException(status_code=400, detail="كمية المخزون غير صالحة") from error
         if quantity > 2147483647:
             raise HTTPException(status_code=400, detail="كمية المخزون غير صالحة")
@@ -1796,6 +1901,7 @@ def get_product_categories(
             },
         }
     except Exception as error:
+        report_caught_error("main")
         store_member_logger.exception("Failed to load product categories")
         raise HTTPException(
             status_code=503,
@@ -1832,6 +1938,7 @@ async def create_product_type(
     except HTTPException:
         raise
     except Exception as error:
+        report_caught_error("main")
         if getattr(error, "code", None) == "23505":
             raise HTTPException(
                 status_code=409,
@@ -1877,6 +1984,7 @@ async def update_product_type(
     except HTTPException:
         raise
     except Exception as error:
+        report_caught_error("main")
         if getattr(error, "code", None) == "23505":
             raise HTTPException(
                 status_code=409,
@@ -1924,6 +2032,7 @@ async def delete_product_type(
     except HTTPException:
         raise
     except Exception as error:
+        report_caught_error("main")
         if getattr(error, "code", None) == "23503":
             raise HTTPException(
                 status_code=409,
@@ -1956,6 +2065,7 @@ async def create_product_subcategory(
         try:
             values["id"] = str(UUID(payload.id))
         except ValueError as error:
+            report_caught_error("main")
             raise HTTPException(status_code=422, detail="معرّف القسم الفرعي غير صالح") from error
     try:
         if "id" in values:
@@ -1979,6 +2089,7 @@ async def create_product_subcategory(
     except HTTPException:
         raise
     except Exception as error:
+        report_caught_error("main")
         if getattr(error, "code", None) == "23505":
             raise HTTPException(
                 status_code=409,
@@ -1999,6 +2110,7 @@ async def update_product_subcategory(
     try:
         normalized_id = str(UUID(subcategory_id))
     except ValueError as error:
+        report_caught_error("main")
         raise HTTPException(status_code=422, detail="معرّف القسم الفرعي غير صالح") from error
     existing = await _execute_db_query(
         supabase_admin.table("product_subcategories")
@@ -2050,6 +2162,7 @@ async def update_product_subcategory(
     except HTTPException:
         raise
     except Exception as error:
+        report_caught_error("main")
         if getattr(error, "code", None) == "23505":
             raise HTTPException(
                 status_code=409,
@@ -2069,6 +2182,7 @@ async def delete_product_subcategory(
     try:
         normalized_id = str(UUID(subcategory_id))
     except ValueError as error:
+        report_caught_error("main")
         raise HTTPException(status_code=422, detail="معرّف القسم الفرعي غير صالح") from error
     try:
         product = await _execute_db_query(
@@ -2093,6 +2207,7 @@ async def delete_product_subcategory(
     except HTTPException:
         raise
     except Exception as error:
+        report_caught_error("main")
         if getattr(error, "code", None) == "23503":
             raise HTTPException(
                 status_code=409,
@@ -2118,6 +2233,7 @@ async def add_product_with_images(
             try:
                 product_id = str(UUID(str(supplied_product_id).strip()))
             except (TypeError, ValueError) as error:
+                report_caught_error("main")
                 raise HTTPException(
                     status_code=422,
                     detail="معرّف مزامنة المنتج غير صالح",
@@ -2132,6 +2248,7 @@ async def add_product_with_images(
         try:
             requested_type_id = int(form.get("product_type_id"))
         except (TypeError, ValueError) as error:
+            report_caught_error("main")
             raise HTTPException(
                 status_code=422,
                 detail="يجب اختيار قسم رئيسي صالح",
@@ -2410,6 +2527,7 @@ async def add_product_with_images(
         raise
 
     except Exception as e:
+        report_caught_error("main")
         store_member_logger.error(
             "Product creation failed (%s)", type(e).__name__
         )
@@ -2463,6 +2581,7 @@ def get_product_images(
                     dict.fromkeys(str(UUID(value)) for value in raw_ids)
                 )
             except ValueError as error:
+                report_caught_error("main")
                 raise HTTPException(
                     status_code=422,
                     detail="معرّف منتج غير صالح",
@@ -2509,6 +2628,7 @@ def get_product_images(
     except HTTPException:
         raise
     except Exception as e:
+        report_caught_error("main")
         print("❌ Error fetching product images:", repr(e))
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -2541,6 +2661,7 @@ async def send_whatsapp_message(to_phone: str, text: str):
             print(f"🔍 WhatsApp API Response Body: {res.text}") # <--- هذا السطر سيكشف السر فوراً
             return res.status_code == 200
         except Exception as e:
+            report_caught_error("main")
             print("❌ Exception in send_whatsapp_message:", repr(e))
             return False
 
@@ -2606,6 +2727,7 @@ def _load_whatsapp_auto_reply_state(session: dict) -> tuple[dict, datetime] | No
     try:
         welcome_time = datetime.fromisoformat(welcome_sent_at)
     except ValueError as error:
+        report_caught_error("main")
         raise RuntimeError("Invalid WhatsApp auto-reply timestamp") from error
     if welcome_time.tzinfo is None:
         raise RuntimeError("WhatsApp auto-reply timestamp must include a timezone")
@@ -2875,6 +2997,7 @@ async def notify_inline_failed_image(sender: str, action: dict) -> None:
                     require_confirmation=True,
                 )
         except (httpx.HTTPError, RuntimeError, ValueError) as error:
+            report_caught_error("main")
             whatsapp_text_log.error(
                 "WhatsApp image forwarding failed: %s", type(error).__name__
             )
@@ -2924,6 +3047,7 @@ async def send_whatsapp_image(
         try:
             payload = response.json()
         except ValueError as error:
+            report_caught_error("main")
             raise RuntimeError("WhatsApp returned an invalid image response") from error
         messages = payload.get("messages") if isinstance(payload, dict) else None
         if (
@@ -2982,6 +3106,7 @@ def normalize_order_text(text: str) -> str:
             normalized.append(str(unicodedata.digit(character)))
             continue
         except (TypeError, ValueError):
+            report_caught_error("main")
             pass
         normalized.append({"أ": "ا", "إ": "ا", "آ": "ا", "ى": "ي"}.get(character, character))
     words = re.sub(r"[^\w]+", " ", "".join(normalized)).split()
@@ -3036,6 +3161,7 @@ def _variant_weight_range(variant: dict) -> Optional[tuple[Decimal, Decimal]]:
         minimum_value = Decimal(str(minimum))
         maximum_value = Decimal(str(maximum))
     except (InvalidOperation, TypeError, ValueError) as error:
+        report_caught_error("main")
         raise ValueError("Invalid variant weight range") from error
     if (
         not minimum_value.is_finite()
@@ -3056,6 +3182,7 @@ def _variant_age_range(variant: dict) -> Optional[tuple[int, int]]:
         minimum_value = int(minimum)
         maximum_value = int(maximum)
     except (TypeError, ValueError, OverflowError) as error:
+        report_caught_error("main")
         raise ValueError("Invalid variant age range") from error
     if minimum_value <= 0 or maximum_value <= minimum_value:
         raise ValueError("Invalid variant age range")
@@ -3086,6 +3213,7 @@ def _resolve_product_variant(
             for variant in variants
         ]
     except (AttributeError, ValueError):
+        report_caught_error("main")
         return None, None, "inventory"
     if any(
         type(variant.get("stock_qty")) is not int or variant["stock_qty"] < 0
@@ -3106,6 +3234,7 @@ def _resolve_product_variant(
         try:
             requested_measurement_value = Decimal(str(requested_value))
         except (InvalidOperation, TypeError, ValueError):
+            report_caught_error("main")
             return None, None, f"{measurement_type}_unavailable"
         if (
             not requested_measurement_value.is_finite()
@@ -3232,6 +3361,7 @@ def _legacy_weight_value(
             _variant_weight_range(variant) is not None for variant in variants
         )
     except (AttributeError, ValueError):
+        report_caught_error("main")
         return None
     if not has_weight_options:
         return None
@@ -3257,6 +3387,7 @@ def _legacy_weight_value(
     try:
         weight = float(numbers[-1] if requested_size else numbers[0])
     except ValueError:
+        report_caught_error("main")
         return None
     return weight if math.isfinite(weight) and weight > 0 else None
 
@@ -3271,6 +3402,7 @@ def _legacy_age_months_value(
             _variant_age_range(variant) is not None for variant in variants
         )
     except (AttributeError, ValueError):
+        report_caught_error("main")
         return None
     if not has_age_options:
         return None
@@ -3446,6 +3578,7 @@ def advance_whatsapp_order_details(session: dict, text: str) -> dict:
                     try:
                         candidate_weight = float(numbers[0])
                     except ValueError:
+                        report_caught_error("main")
                         candidate_weight = 0
                     if math.isfinite(candidate_weight) and candidate_weight > 0:
                         weight = candidate_weight
@@ -3780,6 +3913,7 @@ def _process_whatsapp_product_flow_reply(
     try:
         response_data = json.loads(raw_response)
     except json.JSONDecodeError:
+        report_caught_error("main")
         return {
             "kind": "reply",
             "session_mode": "keep",
@@ -4278,6 +4412,7 @@ async def analyze_whatsapp_message(text: str, session: dict) -> dict:
     try:
         analysis = json.loads(output)
     except json.JSONDecodeError as error:
+        report_caught_error("main")
         raise RuntimeError("External analysis returned invalid WhatsApp analysis JSON") from error
     if (
         not isinstance(analysis, dict)
@@ -5137,6 +5272,7 @@ def save_whatsapp_order(sender_phone: str, session: dict, message_id: str):
                 str(result["order_id"]),
             )
         except Exception:
+            report_caught_error("main")
             push_notification_logger.exception(
                 "Failed to send push notification for WhatsApp order %s",
                 result["order_id"],
@@ -5404,6 +5540,7 @@ async def deliver_customer_invoice(invoice: dict, pdf_bytes: bytes, customer_pho
             f"فاتورة حجوزاتك رقم {str(invoice['id'])[:8]}",
         )
     except httpx.HTTPError as error:
+        report_caught_error("main")
         print("❌ WhatsApp invoice delivery request failed:", repr(error))
         whatsapp_sent = False
     if whatsapp_sent:
@@ -5414,6 +5551,7 @@ async def deliver_customer_invoice(invoice: dict, pdf_bytes: bytes, customer_pho
                 .eq("id", invoice["id"])
             )
         except Exception as error:
+            report_caught_error("main")
             print("❌ Failed to update invoice delivery status:", repr(error))
     return whatsapp_sent
 
@@ -5502,6 +5640,7 @@ async def create_customer_invoice_endpoint(
     except HTTPException:
         raise
     except Exception as error:
+        report_caught_error("main")
         print("❌ Failed to create customer invoice:", repr(error))
         raise HTTPException(status_code=500, detail="تعذر إنشاء فاتورة العميل")
 
@@ -5532,6 +5671,7 @@ def get_customer_invoice_pdf(
     except HTTPException:
         raise
     except Exception as error:
+        report_caught_error("main")
         print("❌ Failed to load customer invoice:", repr(error))
         raise HTTPException(status_code=500, detail="تعذر جلب الفاتورة")
 
@@ -5569,6 +5709,7 @@ async def receive_whatsapp_message(request: Request):
         try:
             messages = _extract_webhook_messages(json.loads(raw_body))
         except (ValueError, UnicodeDecodeError) as error:
+            report_caught_error("main")
             raise HTTPException(status_code=400, detail="Invalid webhook payload") from error
         if messages:
             try:
@@ -5578,6 +5719,7 @@ async def receive_whatsapp_message(request: Request):
                 if type(result.data) is not int or not 0 <= result.data <= len(messages):
                     raise RuntimeError("Invalid WhatsApp inbox response")
             except Exception as error:
+                report_caught_error("main")
                 print("WhatsApp inbox enqueue failed:", type(error).__name__)
                 raise HTTPException(status_code=503, detail="Webhook storage unavailable") from error
         return {"status": "EVENT_RECEIVED"}
@@ -5609,6 +5751,7 @@ async def receive_whatsapp_message(request: Request):
                         try:
                             barcode_value = await download_and_decode_whatsapp_image(image.get("id"))
                         except (httpx.HTTPError, ValueError, RuntimeError) as error:
+                            report_caught_error("main")
                             print("WhatsApp image download failed:", type(error).__name__)
                             if WHATSAPP_IMAGE_FAILURE_ALERTS_ENABLED:
                                 try:
@@ -5617,6 +5760,7 @@ async def receive_whatsapp_message(request: Request):
                                         WHATSAPP_INVALID_IMAGE_MESSAGE,
                                     )
                                 except WhatsAppForwardingConfigurationError as config_error:
+                                    report_caught_error("main")
                                     whatsapp_text_log.error(
                                         "WhatsApp forwarding configuration error: %s",
                                         str(config_error),
@@ -5639,6 +5783,7 @@ async def receive_whatsapp_message(request: Request):
                                         WHATSAPP_UNREADABLE_QR_MESSAGE,
                                     )
                                 except WhatsAppForwardingConfigurationError as config_error:
+                                    report_caught_error("main")
                                     whatsapp_text_log.error(
                                         "WhatsApp forwarding configuration error: %s",
                                         str(config_error),
@@ -5660,6 +5805,7 @@ async def receive_whatsapp_message(request: Request):
                                         forward["forward_customer_name"],
                                     )
                             except Exception as error:
+                                report_caught_error("main")
                                 if isinstance(error, WhatsAppForwardingConfigurationError):
                                     print("WhatsApp image forwarding configuration:", str(error))
                                 elif isinstance(error, httpx.HTTPStatusError):
@@ -5696,6 +5842,7 @@ async def receive_whatsapp_message(request: Request):
                                         forward["forward_customer_name"],
                                     )
                             except Exception as error:
+                                report_caught_error("main")
                                 if isinstance(error, WhatsAppForwardingConfigurationError):
                                     print("WhatsApp image forwarding configuration:", str(error))
                                 elif isinstance(error, httpx.HTTPStatusError):
@@ -5745,6 +5892,7 @@ async def receive_whatsapp_message(request: Request):
                                     "تم تجهيز الفاتورة، لكن تعذر إرسال ملف PDF حالياً. يرجى المحاولة لاحقاً أو التواصل مع التاجر.",
                                 )
                         except Exception as error:
+                            report_caught_error("main")
                             print("❌ Failed to handle WhatsApp invoice request:", repr(error))
                             await send_whatsapp_message(
                                 sender_phone,
@@ -5795,6 +5943,7 @@ async def receive_whatsapp_message(request: Request):
                             message.get("id"),
                         )
                     except Exception as error:
+                        report_caught_error("main")
                         print("❌ Failed to save WhatsApp order:", repr(error))
                         await send_whatsapp_message(
                             sender_phone,
@@ -5834,6 +5983,7 @@ async def receive_whatsapp_message(request: Request):
 
         return {"status": "EVENT_RECEIVED"}
     except Exception as error:
+        report_caught_error("main")
         print("WhatsApp webhook processing failed:", type(error).__name__)
         raise HTTPException(
             status_code=503,
@@ -5940,6 +6090,7 @@ async def scan_product_image(
     except HTTPException:
         raise
     except Exception as error:
+        report_caught_error("main")
         print("❌ Error scanning product image:", repr(error))
         raise HTTPException(status_code=500, detail="تعذر قراءة باركود المنتج") from error
 
@@ -6012,6 +6163,7 @@ def get_customer_basket_slot(
         slot_number = result.data[0].get("slot_number") if result.data else None
         return {"status": "success", "slot_number": slot_number}
     except Exception as error:
+        report_caught_error("main")
         print("❌ Error fetching customer basket slot:", repr(error))
         raise HTTPException(status_code=500, detail="تعذر جلب رقم خانة السلة")
 
@@ -6039,6 +6191,7 @@ def update_customer_basket_slot(
         ).execute()
         return {"status": "success", "slot_number": slot_number}
     except Exception as error:
+        report_caught_error("main")
         print("❌ Error saving customer basket slot:", repr(error))
         raise HTTPException(status_code=500, detail="تعذر حفظ رقم خانة السلة")
 
@@ -6127,6 +6280,7 @@ def get_order_confirmation_notifications(
             "server_now": datetime.now(timezone.utc).isoformat(),
         }
     except Exception as error:
+        report_caught_error("main")
         print("Error fetching order confirmation notifications:", repr(error))
         raise HTTPException(
             status_code=500,
@@ -6150,6 +6304,7 @@ def get_order_delivery_cities(
         )
         return {"status": "success", "data": response.data or []}
     except Exception as error:
+        report_caught_error("main")
         print("Error fetching order delivery cities:", repr(error))
         raise HTTPException(
             status_code=500,
@@ -6179,6 +6334,7 @@ def _validate_delivery_proof_image(image_bytes: bytes, content_type: str) -> Non
         ValueError,
         Image.DecompressionBombError,
     ) as error:
+        report_caught_error("main")
         raise HTTPException(
             status_code=422,
             detail="إحدى صور إثبات التوصيل غير صالحة.",
@@ -6197,6 +6353,7 @@ async def _read_delivery_batch_form(request: Request) -> tuple[
                     detail="إجمالي حجم صور الدفعة يتجاوز 20 ميغابايت.",
                 )
         except ValueError as error:
+            report_caught_error("main")
             raise HTTPException(
                 status_code=400,
                 detail="حجم طلب التوصيل غير صالح.",
@@ -6208,6 +6365,7 @@ async def _read_delivery_batch_form(request: Request) -> tuple[
             max_part_size=64 * 1024,
         )
     except Exception as error:
+        report_caught_error("main")
         order_delivery_logger.warning(
             "Delivery form parsing failed: %s", type(error).__name__
         )
@@ -6240,6 +6398,7 @@ async def _read_delivery_batch_form(request: Request) -> tuple[
                 raise ValueError("Invalid order IDs")
             order_ids = [str(UUID(value)) for value in decoded_order_ids]
         except (ValueError, TypeError, json.JSONDecodeError) as error:
+            report_caught_error("main")
             raise HTTPException(
                 status_code=422,
                 detail="قائمة الطلبات أو معرّف العملية غير صالح.",
@@ -6315,6 +6474,7 @@ async def _remove_delivery_proof_objects(paths: list[str]) -> None:
             paths,
         )
     except Exception as error:
+        report_caught_error("main")
         order_delivery_logger.error(
             "Delivery proof cleanup failed: %s", type(error).__name__
         )
@@ -6383,6 +6543,7 @@ async def get_order_delivery_batch_candidates(
     try:
         order_id = str(UUID(order_id))
     except ValueError as error:
+        report_caught_error("main")
         raise HTTPException(
             status_code=422,
             detail="معرّف الطلب غير صالح.",
@@ -6405,6 +6566,7 @@ async def get_order_delivery_batch_candidates(
             raise RuntimeError("Invalid delivery candidate response")
         return {"status": "success", **data}
     except Exception as error:
+        report_caught_error("main")
         response_error = _delivery_batch_error_response(error)
         if response_error.status_code != 500:
             raise response_error from error
@@ -6464,6 +6626,7 @@ async def create_order_delivery_batch(
                 "sha256": photo["sha256"],
             })
     except Exception as error:
+        report_caught_error("main")
         await _remove_delivery_proof_objects(uploaded_paths)
         order_delivery_logger.error(
             "Delivery proof upload failed: %s", type(error).__name__
@@ -6498,6 +6661,7 @@ async def create_order_delivery_batch(
         ):
             raise RuntimeError("Invalid delivery batch completion response")
     except Exception as error:
+        report_caught_error("main")
         try:
             existing_result = await _execute_db_query(
                 supabase_admin.table("order_delivery_batches")
@@ -6506,6 +6670,7 @@ async def create_order_delivery_batch(
                 .limit(1)
             )
         except Exception as lookup_error:
+            report_caught_error("main")
             order_delivery_logger.error(
                 "Delivery batch outcome lookup failed: %s",
                 type(lookup_error).__name__,
@@ -6552,6 +6717,7 @@ async def create_order_delivery_batch(
                     else "pending"
                 )
             except Exception as lookup_error:
+                report_caught_error("main")
                 order_delivery_logger.error(
                     "Delivery notification status lookup failed: %s",
                     type(lookup_error).__name__,
@@ -6627,6 +6793,7 @@ def get_orders(
         elif created_after_time is not None:
             snapshot_time = datetime.now(timezone.utc)
     except (AttributeError, TypeError, ValueError) as error:
+        report_caught_error("main")
         raise HTTPException(
             status_code=422,
             detail="Order sync time range is invalid",
@@ -6732,6 +6899,7 @@ def get_orders(
                     if isinstance(row, dict)
                 }
             except Exception as error:
+                report_caught_error("main")
                 order_delivery_logger.error(
                     "Delivery notification status query failed: %s",
                     type(error).__name__,
@@ -6769,6 +6937,7 @@ def get_orders(
         return result
         
     except Exception as e:
+        report_caught_error("main")
         print("❌ Error fetching orders:", repr(e))
         raise HTTPException(status_code=500, detail=str(e))
     
@@ -6822,6 +6991,7 @@ def get_order_details(
     except HTTPException:
         raise
     except Exception as e:
+        report_caught_error("main")
         print("❌ Error fetching order details:", repr(e))
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -6904,6 +7074,7 @@ def update_order_status(
     except HTTPException:
         raise
     except Exception as e:
+        report_caught_error("main")
         print("❌ Error updating order status:", repr(e))
         if "INVALID_ORDER_STATUS_TRANSITION" in str(e):
             raise HTTPException(
@@ -6993,6 +7164,7 @@ def update_customer_basket_status(
     except HTTPException:
         raise
     except Exception as error:
+        report_caught_error("main")
         print("❌ Error updating customer basket status:", repr(error))
         if "INSUFFICIENT_INVENTORY" in str(error):
             raise HTTPException(
@@ -7054,6 +7226,7 @@ def update_order_payment(
     except HTTPException:
         raise
     except Exception as error:
+        report_caught_error("main")
         print("❌ Failed to update order payment:", repr(error))
         raise HTTPException(status_code=500, detail="تعذر تحديث حالة الدفع")
 
@@ -7116,6 +7289,7 @@ def register_push_token(
             on_conflict="token_hash",
         ).execute()
     except Exception as error:
+        report_caught_error("main")
         push_notification_logger.exception("Failed to register Android push token")
         raise HTTPException(
             status_code=503,
@@ -7228,6 +7402,7 @@ def create_manual_order(
     except HTTPException:
         raise
     except Exception as error:
+        report_caught_error("main")
         print("❌ Error creating manual order:", repr(error))
         if "PRODUCT_NOT_ACTIVE" in str(error):
             raise HTTPException(
@@ -7310,6 +7485,7 @@ def get_customer_suggestions(
             offset += len(rows)
         return {"status": "success", "data": suggestions}
     except Exception as error:
+        report_caught_error("main")
         print("❌ Error fetching customer suggestions:", repr(error))
         raise HTTPException(status_code=500, detail="تعذر جلب أسماء العملاء") from error
 
@@ -7378,6 +7554,7 @@ def create_order(
     except HTTPException:
         raise
     except Exception as e:
+        report_caught_error("main")
         print("❌ Error creating POS order:", repr(e))
         if "PRODUCT_NOT_ACTIVE" in str(e):
             raise HTTPException(
@@ -7476,6 +7653,7 @@ def get_team_access(
             .data
         )
     except Exception as error:
+        report_caught_error("main")
         store_member_logger.exception("Failed to load store density for member")
         raise HTTPException(status_code=503, detail="تعذر تحميل إعدادات المتجر") from error
     return {
@@ -7505,6 +7683,7 @@ def list_store_members(
         )
         return {"data": result.data or []}
     except Exception as error:
+        report_caught_error("main")
         store_member_logger.exception("Failed to list store members")
         raise HTTPException(status_code=503, detail="تعذر جلب مستخدمي المتجر") from error
 
@@ -7530,6 +7709,7 @@ async def create_store_member(
                 },
             )
     except httpx.RequestError as error:
+        report_caught_error("main")
         raise HTTPException(status_code=503, detail="تعذر إنشاء حساب المستخدم") from error
 
     if auth_response.status_code in (400, 422):
@@ -7543,11 +7723,13 @@ async def create_store_member(
     try:
         auth_data = auth_response.json()
     except ValueError as error:
+        report_caught_error("main")
         raise HTTPException(status_code=502, detail="استجابة إنشاء الحساب غير صالحة") from error
     user_id = auth_data.get("id") if isinstance(auth_data, dict) else None
     try:
         user_id = str(UUID(str(user_id)))
     except (ValueError, TypeError, AttributeError) as error:
+        report_caught_error("main")
         raise HTTPException(status_code=502, detail="استجابة إنشاء الحساب غير صالحة") from error
 
     try:
@@ -7563,10 +7745,12 @@ async def create_store_member(
             })
         )
     except Exception as error:
+        report_caught_error("main")
         store_member_logger.exception("Failed to save store membership")
         try:
             await _delete_supabase_auth_user(user_id)
         except Exception:
+            report_caught_error("main")
             store_member_logger.exception("Failed to remove orphaned Supabase user")
         raise HTTPException(status_code=503, detail="تعذر حفظ عضوية المستخدم") from error
 
@@ -7591,6 +7775,7 @@ def update_store_member_permissions(
     try:
         normalized_id = str(UUID(member_id))
     except ValueError as error:
+        report_caught_error("main")
         raise HTTPException(status_code=422, detail="معرّف المستخدم غير صالح") from error
     try:
         result = (
@@ -7610,6 +7795,7 @@ def update_store_member_permissions(
     except HTTPException:
         raise
     except Exception as error:
+        report_caught_error("main")
         store_member_logger.exception("Failed to update store member permissions")
         raise HTTPException(status_code=503, detail="تعذر تحديث الصلاحيات") from error
 
@@ -7623,6 +7809,7 @@ def update_store_member_active(
     try:
         normalized_id = str(UUID(member_id))
     except ValueError as error:
+        report_caught_error("main")
         raise HTTPException(status_code=422, detail="معرّف المستخدم غير صالح") from error
     if normalized_id == access.user_id:
         raise HTTPException(status_code=422, detail="لا يمكن تعطيل حساب المالك")
@@ -7644,6 +7831,7 @@ def update_store_member_active(
     except HTTPException:
         raise
     except Exception as error:
+        report_caught_error("main")
         store_member_logger.exception("Failed to update store member status")
         raise HTTPException(status_code=503, detail="تعذر تحديث حالة المستخدم") from error
 
@@ -7658,6 +7846,7 @@ async def reset_store_member_password(
     try:
         normalized_id = str(UUID(member_id))
     except ValueError as error:
+        report_caught_error("main")
         raise HTTPException(status_code=422, detail="معرّف المستخدم غير صالح") from error
     if normalized_id == access.user_id:
         raise HTTPException(status_code=422, detail="استخدم إعدادات حسابك لتغيير كلمة المرور")
@@ -7676,6 +7865,7 @@ async def reset_store_member_password(
             )
         )
     except Exception as error:
+        report_caught_error("main")
         store_member_logger.exception("Failed to load member before password reset")
         raise HTTPException(status_code=503, detail="تعذر التحقق من المستخدم") from error
     if not membership:
@@ -7696,6 +7886,7 @@ async def reset_store_member_password(
         if not updated.data:
             raise RuntimeError("Membership reset flag was not saved")
     except Exception as error:
+        report_caught_error("main")
         store_member_logger.exception("Failed to prepare member password reset")
         raise HTTPException(status_code=503, detail="تعذر تجهيز إعادة تعيين كلمة المرور") from error
 
@@ -7708,6 +7899,7 @@ async def reset_store_member_password(
                 json={"password": temporary_password},
             )
     except httpx.RequestError as error:
+        report_caught_error("main")
         auth_response = None
         reset_error = error
     else:
@@ -7720,6 +7912,7 @@ async def reset_store_member_password(
                 "updated_at": datetime.now(timezone.utc).isoformat(),
             }).eq("owner_id", access.owner_id).eq("user_id", normalized_id).execute()
         except Exception:
+            report_caught_error("main")
             store_member_logger.exception("Failed to restore member password reset state")
         if reset_error:
             raise HTTPException(status_code=503, detail="تعذر الاتصال لإعادة تعيين كلمة المرور") from reset_error
@@ -7763,6 +7956,7 @@ def get_store_settings(
             
         return {"status": "success", "data": response.data[0]}
     except Exception as e:
+        report_caught_error("main")
         print("❌ Error fetching store settings:", repr(e))
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -7799,6 +7993,7 @@ def save_store_settings(
             "data": res.data
         }
     except Exception as e:
+        report_caught_error("main")
         print("❌ Error saving store settings:", repr(e))
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -7815,6 +8010,7 @@ async def get_whatsapp_auto_reply_settings(
             .limit(1)
         )
     except Exception as error:
+        report_caught_error("main")
         logging.getLogger("uvicorn.error.whatsapp_settings").error(
             "WhatsApp automation setting read failed: %s",
             type(error).__name__,
@@ -7856,6 +8052,7 @@ async def update_whatsapp_auto_reply_settings(
         if result.data is not True:
             raise RuntimeError("WhatsApp automation setting update was not confirmed")
     except Exception as error:
+        report_caught_error("main")
         logging.getLogger("uvicorn.error.whatsapp_settings").error(
             "WhatsApp automation setting update failed: %s",
             type(error).__name__,
@@ -7900,6 +8097,7 @@ async def get_whatsapp_settings(
             },
         }
     except httpx.HTTPStatusError as e:
+        report_caught_error("main")
         print("❌ WhatsApp connection check failed:", e.response.status_code)
         return {
             "status": "success",
@@ -7909,6 +8107,7 @@ async def get_whatsapp_settings(
             },
         }
     except httpx.RequestError as e:
+        report_caught_error("main")
         print("❌ WhatsApp connection check request failed:", repr(e))
         raise HTTPException(
             status_code=502,
@@ -7954,6 +8153,7 @@ async def get_project_storage_usage(
             },
         }
     except Exception as error:
+        report_caught_error("main")
         print("Project storage measurement failed:", type(error).__name__)
         raise HTTPException(
             status_code=503, detail="تعذر قياس مساحة التخزين أو قراءة إعدادات الحصة"
@@ -7976,6 +8176,7 @@ async def get_product_storage(
                 raise ValueError(f"Invalid {field}")
         return {"status": "success", "data": data}
     except Exception as error:
+        report_caught_error("main")
         print("Product storage measurement failed:", type(error).__name__)
         raise HTTPException(
             status_code=503, detail="تعذر قياس مساحة المنتجات والصور"
@@ -8045,6 +8246,7 @@ async def get_database_storage(
             },
         }
     except httpx.HTTPStatusError as error:
+        report_caught_error("main")
         print(
             "❌ Supabase disk utilization request failed:",
             error.response.status_code,
@@ -8054,12 +8256,14 @@ async def get_database_storage(
             detail="تعذر جلب مساحة قاعدة البيانات من Supabase",
         ) from error
     except httpx.RequestError as error:
+        report_caught_error("main")
         print("❌ Supabase disk utilization request failed:", repr(error))
         raise HTTPException(
             status_code=502,
             detail="تعذر الاتصال بخدمة Supabase لمراقبة المساحة",
         ) from error
     except (ValueError, TypeError, AttributeError) as error:
+        report_caught_error("main")
         print("❌ Invalid Supabase disk utilization response:", repr(error))
         raise HTTPException(
             status_code=502,
@@ -8088,6 +8292,7 @@ def get_dashboard(
             raise RuntimeError("Invalid dashboard summary response")
         return {"status": "success", "data": result}
     except Exception as error:
+        report_caught_error("main")
         print("❌ Failed to load dashboard:", repr(error))
         raise HTTPException(status_code=500, detail="تعذر تحميل بيانات الرئيسية")
 
@@ -8111,6 +8316,7 @@ def get_sales_reports(
             "data": summary,
         }
     except Exception as e:
+        report_caught_error("main")
         print("❌ Error fetching reports:", repr(e))
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -8142,6 +8348,7 @@ def delete_product(
     except HTTPException:
         raise
     except Exception as e:
+        report_caught_error("main")
         print("❌ Error archiving product:", repr(e))
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -8187,6 +8394,7 @@ def restore_product(
     except HTTPException:
         raise
     except Exception as error:
+        report_caught_error("main")
         print("❌ Error restoring product:", repr(error))
         raise HTTPException(
             status_code=503,
@@ -8223,6 +8431,7 @@ def get_product_full_details(
     except HTTPException:
         raise
     except Exception as e:
+        report_caught_error("main")
         print("❌ Error fetching product details:", repr(e))
         raise HTTPException(status_code=500, detail=f"خطأ في جلب تفاصيل المنتج: {str(e)}")
 
@@ -8287,12 +8496,14 @@ async def update_product(
         try:
             current_type_id = int(current_product.get("product_type_id", 1))
         except (TypeError, ValueError):
+            report_caught_error("main")
             current_type_id = -1
         try:
             requested_type_id = int(
                 form.get("product_type_id") or current_type_id
             )
         except (TypeError, ValueError) as error:
+            report_caught_error("main")
             raise HTTPException(status_code=422, detail="القسم الرئيسي غير صالح") from error
         if requested_type_id != current_type_id:
             raise HTTPException(
@@ -8500,6 +8711,7 @@ async def update_product(
     except HTTPException:
         raise
     except Exception as e:
+        report_caught_error("main")
         print("❌ Error updating product securely:", repr(e))
         if _is_duplicate_model_number_error(e):
             raise HTTPException(
