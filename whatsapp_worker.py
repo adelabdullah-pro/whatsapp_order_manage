@@ -11,6 +11,10 @@ from PIL import Image, UnidentifiedImageError
 from starlette.concurrency import run_in_threadpool
 
 import main
+from error_alerts import (
+    AlertLogHandler, ErrorAlert, configure_caught_reporter, create_alert_service,
+    report_caught_error, report_safely,
+)
 
 
 log = logging.getLogger("whatsapp_worker")
@@ -61,6 +65,7 @@ def _check_image_dimensions(image_bytes: bytes) -> None:
             if image.width * image.height > MAX_IMAGE_PIXELS:
                 raise UnusableImageError("Image dimensions exceed the limit")
     except (UnidentifiedImageError, OSError, Image.DecompressionBombError) as error:
+        report_caught_error("whatsapp_worker")
         raise UnusableImageError("Invalid image") from error
 
 
@@ -107,6 +112,7 @@ async def forward_unrecognized_product_image(
             media_id, session.get("customer_name")
         )
     except main.WhatsAppForwardingConfigurationError as error:
+        report_caught_error("whatsapp_worker")
         log.error("WhatsApp forwarding configuration error: %s", error)
         return reply("تعذر تحويل الصورة للتاجر حالياً، يرجى التواصل معه مباشرة.")
 
@@ -115,6 +121,7 @@ async def plan_failed_image(sender: str, media_id: str | None, session: dict, te
     try:
         return await main.whatsapp_failed_image_action(sender, media_id, session, text)
     except main.WhatsAppForwardingConfigurationError as error:
+        report_caught_error("whatsapp_worker")
         log.error("WhatsApp forwarding configuration error: %s", error)
         return reply(main.WHATSAPP_IMAGE_FORWARD_FAILURE_MESSAGE)
 
@@ -226,6 +233,7 @@ async def plan_message(
             async with image_slots:
                 barcode = await decode_image(client, image.get("id"))
         except UnusableImageError:
+            report_caught_error("whatsapp_worker")
             if main.WHATSAPP_IMAGE_FAILURE_ALERTS_ENABLED:
                 return preserve_auto_reply_state(await plan_failed_image(
                     sender, image.get("id"), session, main.WHATSAPP_INVALID_IMAGE_MESSAGE
@@ -234,6 +242,7 @@ async def plan_message(
                 reply("تعذر قراءة الصورة. يرجى إرسال صورة واضحة وصالحة.")
             )
         except (httpx.HTTPError, RuntimeError, ValueError):
+            report_caught_error("whatsapp_worker")
             if not main.WHATSAPP_IMAGE_FAILURE_ALERTS_ENABLED:
                 raise
             return preserve_auto_reply_state(await plan_failed_image(
@@ -366,6 +375,7 @@ async def deliver_outbox(job: dict, client: httpx.AsyncClient) -> None:
                         job, client, job["image_alert_phone"], job["image_alert_text"], "owner"
                     )
                 except (httpx.HTTPError, RuntimeError, ValueError) as error:
+                    report_caught_error("whatsapp_worker")
                     owner_error = error
             if not job.get("image_initial_customer_sent"):
                 await send_image_notice_text(
@@ -415,6 +425,7 @@ async def deliver_outbox(job: dict, client: httpx.AsyncClient) -> None:
                     require_confirmation=bool(job.get("image_alert_phone")),
                 )
             except (httpx.HTTPError, RuntimeError, ValueError) as error:
+                report_caught_error("whatsapp_worker")
                 if job.get("image_alert_phone"):
                     raise ImageForwardError(error) from error
                 raise
@@ -460,6 +471,7 @@ async def deliver_order_confirmation(job: dict, client: httpx.AsyncClient) -> No
     try:
         expires_at = datetime.fromisoformat(expiry_value.replace("Z", "+00:00"))
     except ValueError as error:
+        report_caught_error("whatsapp_worker")
         raise PermanentOrderConfirmationError("message_timestamp_invalid") from error
     if expires_at.tzinfo is None:
         raise PermanentOrderConfirmationError("message_timestamp_invalid")
@@ -490,6 +502,7 @@ async def deliver_order_confirmation(job: dict, client: httpx.AsyncClient) -> No
     try:
         payload = response.json()
     except ValueError as error:
+        report_caught_error("whatsapp_worker")
         raise RuntimeError("WhatsApp returned an invalid confirmation response") from error
     messages = payload.get("messages") if isinstance(payload, dict) else None
     if not isinstance(messages, list) or not messages or not messages[0].get("id"):
@@ -520,6 +533,7 @@ async def deliver_order_delivery_notification(
         try:
             payload = response.json()
         except ValueError:
+            report_caught_error("whatsapp_worker")
             payload = {}
         api_error = payload.get("error") if isinstance(payload, dict) else None
         if isinstance(api_error, dict) and str(api_error.get("code")) == "131047":
@@ -530,6 +544,7 @@ async def deliver_order_delivery_notification(
     try:
         payload = response.json()
     except ValueError as error:
+        report_caught_error("whatsapp_worker")
         raise RuntimeError("WhatsApp returned an invalid delivery response") from error
     messages = payload.get("messages") if isinstance(payload, dict) else None
     if (
@@ -567,6 +582,7 @@ async def notify_order_owner(message_id: str) -> None:
             str(order.get("id") or ""),
         )
     except Exception:
+        report_caught_error("whatsapp_worker")
         log.exception(
             "Failed to send push notification for WhatsApp message %s",
             message_id,
@@ -596,6 +612,7 @@ async def renew_lease(kind: str, job: dict, lost: asyncio.Event) -> None:
                 lost.set()
                 return
         except Exception as error:
+            report_caught_error("whatsapp_worker")
             log.error("WhatsApp %s lease renewal failed: %s", kind, type(error).__name__)
             lost.set()
             return
@@ -675,6 +692,7 @@ async def process_claim(
     except asyncio.CancelledError:
         raise
     except Exception as error:
+        report_caught_error("whatsapp_worker")
         log.error("WhatsApp %s processing failed: %s", kind, type(error).__name__)
         if (
             kind == "outbox"
@@ -687,6 +705,7 @@ async def process_claim(
                     return
                 log.error("WhatsApp image failure notice could not be scheduled")
             except Exception as switch_error:
+                report_caught_error("whatsapp_worker")
                 log.error(
                     "WhatsApp image failure notice scheduling failed: %s",
                     type(switch_error).__name__,
@@ -728,6 +747,7 @@ async def process_claim(
             if recorded is not True:
                 log.error("WhatsApp %s failure could not be recorded: lease lost", kind)
         except Exception as record_error:
+            report_caught_error("whatsapp_worker")
             log.error("WhatsApp %s failure recording failed: %s", kind, type(record_error).__name__)
     finally:
         heartbeat.cancel()
@@ -761,6 +781,7 @@ async def consume(kind: str, client: httpx.AsyncClient, image_slots: asyncio.Sem
         except asyncio.CancelledError:
             raise
         except Exception as error:
+            report_caught_error("whatsapp_worker")
             log.error("WhatsApp %s consumer failed: %s", kind, type(error).__name__)
             await asyncio.sleep(POLL_SECONDS)
 
@@ -811,6 +832,29 @@ async def run_worker() -> None:
         )
 
 
+async def run_worker_with_alerts() -> None:
+    service = create_alert_service(main.supabase_admin)
+    handler = None
+    if service is not None:
+        service.start()
+        configure_caught_reporter(service, "worker")
+        handler = AlertLogHandler(service, "worker")
+        log.addHandler(handler)
+    try:
+        await run_worker()
+    except Exception:
+        report_caught_error("whatsapp_worker")
+        if service is not None:
+            report_safely(service, ErrorAlert.create("worker", "worker", "worker.processing"))
+        raise
+    finally:
+        configure_caught_reporter(None, "worker")
+        if handler is not None:
+            log.removeHandler(handler)
+        if service is not None:
+            await service.stop()
+
+
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
-    asyncio.run(run_worker())
+    asyncio.run(run_worker_with_alerts())
