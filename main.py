@@ -2642,7 +2642,7 @@ async def send_whatsapp_message(to_phone: str, text: str):
         return False
 
 
-    url = f"https://graph.facebook.com/v19.0/{PHONE_NUMBER_ID}/messages"
+    url = f"https://graph.facebook.com/v27.0/{PHONE_NUMBER_ID}/messages"
     headers = {
         "Authorization": f"Bearer {WHATSAPP_TOKEN}",
         "Content-Type": "application/json",
@@ -2672,7 +2672,7 @@ async def send_whatsapp_interactive_message(
 ) -> None:
     if not WHATSAPP_TOKEN or not PHONE_NUMBER_ID:
         raise RuntimeError("WhatsApp interactive messaging is not configured")
-    url = f"https://graph.facebook.com/v19.0/{PHONE_NUMBER_ID}/messages"
+    url = f"https://graph.facebook.com/v27.0/{PHONE_NUMBER_ID}/messages"
     async with httpx.AsyncClient(timeout=30) as client:
         response = await client.post(
             url,
@@ -3028,7 +3028,7 @@ async def send_whatsapp_image(
         else "غير معروف"
     )
     response = await client.post(
-        f"https://graph.facebook.com/v19.0/{PHONE_NUMBER_ID}/messages",
+        f"https://graph.facebook.com/v27.0/{PHONE_NUMBER_ID}/messages",
         headers={"Authorization": f"Bearer {WHATSAPP_TOKEN}"},
         json={
             "messaging_product": "whatsapp", "to": to_phone, "type": "image",
@@ -5462,8 +5462,8 @@ async def send_whatsapp_document(to_phone: str, document: bytes, filename: str, 
         return False
 
     headers = {"Authorization": f"Bearer {WHATSAPP_TOKEN}"}
-    upload_url = f"https://graph.facebook.com/v19.0/{PHONE_NUMBER_ID}/media"
-    message_url = f"https://graph.facebook.com/v19.0/{PHONE_NUMBER_ID}/messages"
+    upload_url = f"https://graph.facebook.com/v27.0/{PHONE_NUMBER_ID}/media"
+    message_url = f"https://graph.facebook.com/v27.0/{PHONE_NUMBER_ID}/messages"
 
     async with httpx.AsyncClient(timeout=30) as client:
         upload_response = await client.post(
@@ -6098,7 +6098,7 @@ async def scan_product_image(
 async def download_and_decode_whatsapp_image(media_id: str) -> Optional[str]:
     if not isinstance(media_id, str) or not media_id:
         raise ValueError("WhatsApp image media ID is missing")
-    media_url_endpoint = f"https://graph.facebook.com/v19.0/{media_id}"
+    media_url_endpoint = f"https://graph.facebook.com/v27.0/{media_id}"
     headers = {"Authorization": f"Bearer {WHATSAPP_TOKEN}"}
     async with httpx.AsyncClient(timeout=30) as client:
         res = await client.get(media_url_endpoint, headers=headers)
@@ -8077,7 +8077,7 @@ async def get_whatsapp_settings(
             },
         }
 
-    url = f"https://graph.facebook.com/v19.0/{PHONE_NUMBER_ID}"
+    url = f"https://graph.facebook.com/v27.0/{PHONE_NUMBER_ID}"
     headers = {"Authorization": f"Bearer {WHATSAPP_TOKEN}"}
 
     try:
