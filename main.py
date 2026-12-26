@@ -2814,8 +2814,6 @@ async def _general_whatsapp_text_action(sender: str, session: dict) -> dict:
         previous_state, welcome_time = loaded_state
         state = dict(previous_state)
         if now - welcome_time < timedelta(minutes=2):
-            if state["followup_sent_within_cooldown"]:
-                return {"kind": "ignore", "session_mode": "keep"}
             state["followup_sent_within_cooldown"] = True
         text = WHATSAPP_AUTO_REPLY_BOOKING_GUIDANCE
 
