@@ -1350,6 +1350,69 @@ def get_product_changes(
             detail="تعذر جلب تغييرات المنتجات",
         ) from error
 
+
+class ProductShareCountRequest(BaseModel):
+    product_ids: List[str]
+
+
+@app.post("/api/products/share-counts")
+def increment_product_share_counts(
+    data: ProductShareCountRequest,
+    user_id: str = Depends(require_store_permission("products.view")),
+):
+    if not 1 <= len(data.product_ids) <= 500:
+        raise HTTPException(
+            status_code=422,
+            detail="عدد المنتجات المطلوب تحديث مشاركاتها غير صالح",
+        )
+    try:
+        product_ids = list(dict.fromkeys(str(UUID(value)) for value in data.product_ids))
+    except (TypeError, ValueError) as error:
+        raise HTTPException(
+            status_code=422,
+            detail="معرّف المنتج غير صالح",
+        ) from error
+
+    try:
+        result = supabase_admin.rpc(
+            "increment_product_share_counts",
+            {
+                "p_product_ids": product_ids,
+                "p_owner_id": user_id,
+            },
+        ).execute().data
+        if not isinstance(result, list):
+            raise RuntimeError("Invalid product share count response")
+        counts = {
+            str(item.get("product_id")): item.get("share_count")
+            for item in result
+            if isinstance(item, dict)
+        }
+        if set(counts) != set(product_ids) or any(
+            type(count) is not int or count < 1 for count in counts.values()
+        ):
+            raise HTTPException(
+                status_code=404,
+                detail="تعذر تحديث عدد مشاركات بعض المنتجات",
+            )
+        return {
+            "status": "success",
+            "data": [
+                {"product_id": product_id, "share_count": counts[product_id]}
+                for product_id in product_ids
+            ],
+        }
+    except HTTPException:
+        raise
+    except Exception as error:
+        report_caught_error("main")
+        print("❌ Error updating product share counts:", repr(error))
+        raise HTTPException(
+            status_code=503,
+            detail="تعذر تحديث عدد مشاركات المنتجات",
+        ) from error
+
+
 # ==================== حفظ المنتج مع الصور والألوان ====================
 def _parse_boolean_form_value(value, default: bool) -> bool:
     if value is None:
