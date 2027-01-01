@@ -694,6 +694,22 @@ async def process_claim(
     except Exception as error:
         report_caught_error("whatsapp_worker")
         log.error("WhatsApp %s processing failed: %s", kind, type(error).__name__)
+        if kind == "outbox" and isinstance(error, httpx.HTTPStatusError):
+            meta_code = None
+            if error.request.url.host == "graph.facebook.com":
+                try:
+                    payload = error.response.json()
+                except ValueError:
+                    payload = None
+                if isinstance(payload, dict) and isinstance(payload.get("error"), dict):
+                    code = payload["error"].get("code")
+                    if type(code) is int:
+                        meta_code = code
+            log.error(
+                "WhatsApp outbox HTTP status: %s; Meta error code: %s",
+                error.response.status_code,
+                meta_code if meta_code is not None else "unavailable",
+            )
         if (
             kind == "outbox"
             and isinstance(error, ImageForwardError)
